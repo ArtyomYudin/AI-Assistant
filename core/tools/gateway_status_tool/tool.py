@@ -20,6 +20,7 @@ from collections import Counter
 from typing import Any
 
 from core.tools.context import attach_table
+from core.tools.gateway_status_tool.config import MAX_TABLE_ROWS
 from core.tools.mail_audit_tool.client import _get_client
 
 logger = logging.getLogger(__name__)
@@ -222,7 +223,13 @@ def _parse_mynetworks(raw_stdout: str, network_filter: str = "") -> dict[str, An
         return res
 
     # Большой список (> 15): отправляем в side-channel таблицу,
-    # а модели НЕ даём preview_first_5, чтобы она не перечисляла обрывок списка
+    # а модели НЕ даём preview_first_5, чтобы она не перечисляла обрывок списка.
+    #
+    # total_available=total — обязательно: если записей больше MAX_TABLE_ROWS,
+    # attach_table отрисует только первые MAX_TABLE_ROWS строк, а плашка
+    # «Показаны первые N из M» должна считать M по реальному total, а не
+    # по len(rows). Сейчас entries не пре-обрезается, поэтому len(rows) == total,
+    # но передаём явно — на случай, если кто-то добавит обрезку выше.
     rows = [
         [f"`{e['network']}`", e["comment"] or "—", f"`{e['source']}`"]
         for e in entries
@@ -230,23 +237,42 @@ def _parse_mynetworks(raw_stdout: str, network_filter: str = "") -> dict[str, An
     title = (
         f"Доверенные IP-адреса и подсети (фильтр: {network_filter})"
         if network_filter
-        else "Доверенные IP-адреса и подсети шлюза (отправка без авторизации)"
+        else "Доверенные IP-адреса и подсети шлюза"
     )
     attach_table(
         title=title,
         headers=["IP / Подсеть", "Назначение / Комментарий", "Источник"],
         rows=rows,
+        max_rows=MAX_TABLE_ROWS,
+        total_available=total,
     )
+
+    shown = min(total, MAX_TABLE_ROWS)
+    truncated = total > MAX_TABLE_ROWS
 
     return {
         "total_allowed_networks": total,
+        # Сколько реально попало в таблицу — нужно LLM, чтобы не говорить
+        # «полный список», когда показаны только первые MAX_TABLE_ROWS.
+        "shown_in_table": shown,
+        # truncated=true ТОЛЬКО если сработал safety cap MAX_TABLE_ROWS.
+        # В отличие от mail_audit, здесь нет пользовательского limit, так что
+        # единственная причина truncated — превышение размера таблицы.
+        "truncated": truncated,
         "filter_applied": network_filter or None,
         "display_mode": "attached_automatically",
         "instruction_for_assistant": (
-            f"Найдено {total} записей. Полная таблица со всеми адресами БУДЕТ "
+            f"Найдено {total} записей. Таблица со списком БУДЕТ "
             "АВТОМАТИЧЕСКИ ПРИКРЕПЛЕНА системой сразу после твоего сообщения. "
             "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО перечислять отдельные IP-адреса в тексте — "
-            "сообщи только общее количество и напиши, что полный список представлен в таблице ниже."
+            "сообщи только общее количество и напиши, что список представлен "
+            "в таблице ниже.\n\n"
+            f"В таблице показано {shown} строк из {total}. "
+            "Если truncated=true — записей в mynetworks больше MAX_TABLE_ROWS, "
+            "показать все в одном сообщении невозможно; предупреди пользователя "
+            "и предложи уточнить network_filter, чтобы сузить выборку.\n\n"
+            "Если truncated=false, а показано меньше чем total — этого быть "
+            "не должно (нет пользовательского limit); не предупреждай."
         ),
     }
 

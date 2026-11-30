@@ -362,15 +362,23 @@ class AnswerGenerator:
             yield {"type": "error", "text": "Произошла ошибка при генерации ответа."}
             return
 
-        if full.strip():
-            generated_tokens = count_tokens(full)
+        if llm_only_reply.strip():
+            # generated_tokens — ТОЛЬКО то, что выдала LLM.
+            # attached_markdown (side-channel-таблица) генерится на сервере,
+            # в decode_tok/s она не входит — иначе метрика завышается в
+            # десятки раз (200-row таблица = ~10000 tok, а LLM-ответ = ~120 tok).
+            generated_tokens = count_tokens(llm_only_reply)
+            attachment_tokens = (
+                count_tokens(attached_markdown) if attached_markdown else 0
+            )
             total_time = time.time() - start_time
             gen_time = time.time() - llm_start
             decode_time = max(gen_time - ttft_seconds, 0.001)
             decode_tps = generated_tokens / decode_time
 
             logger.info(
-                f"[{user_id}] 📊 TOOL-FLOW: {generated_tokens} tok | "
+                f"[{user_id}] 📊 TOOL-FLOW: {generated_tokens} tok "
+                f"(+{attachment_tokens} tok attach) | "
                 f"tools={[tc['name'] for tc in first_response.tool_calls]} | "
                 f"TTFT={ttft_seconds:.2f}s | decode={decode_time:.2f}s | "
                 f"decode_tok/s={decode_tps:.0f} | tool-flow={total_time:.2f}s"

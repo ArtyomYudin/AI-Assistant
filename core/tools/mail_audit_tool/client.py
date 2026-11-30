@@ -49,6 +49,16 @@ class AsyncJournalClient:
         self.key_path = key_path
         self._conn: Optional[asyncssh.SSHClientConnection] = None
         self._connect_lock = asyncio.Lock()
+        # OpenSSH default MaxSessions=10 — при превышении conn.run()
+        # бросает ChannelOpenError, retry-цикл инвалидирует коннект,
+        # и все параллельные запросы умирают одновременно. Семафор на 8
+        # оставляет буфер для keepalive и служебных каналов.
+        #
+        # Актуально при hourly trace bucketing: каждая
+        # часовая корзина открывает свой канал, и их количество теперь
+        # зависит от разброса qid'ов по времени, а не от фиксированного
+        # batch_size=12.
+        self._channel_sem = asyncio.Semaphore(8)
 
     async def _ensure_connected(self) -> asyncssh.SSHClientConnection:
         # Быстрый путь без lock'а: уже подключены.
@@ -143,11 +153,12 @@ class AsyncJournalClient:
 
         remote_cmd = " ".join(cmd)
 
-        result = await conn.run(
-            remote_cmd,
-            check=False,
-            timeout=SSH_QUERY_TIMEOUT,
-        )
+        async with self._channel_sem:
+            result = await conn.run(
+                remote_cmd,
+                check=False,
+                timeout=SSH_QUERY_TIMEOUT,
+            )
 
         out = (result.stdout or "").strip()
         err = (result.stderr or "").strip()
@@ -182,11 +193,12 @@ class AsyncJournalClient:
         for attempt in (1, 2):
             conn = await self._ensure_connected()
             try:
-                result = await conn.run(
-                    remote_cmd,
-                    check=False,
-                    timeout=SSH_QUERY_TIMEOUT,
-                )
+                async with self._channel_sem:
+                    result = await conn.run(
+                        remote_cmd,
+                        check=False,
+                        timeout=SSH_QUERY_TIMEOUT,
+                    )
                 out = (result.stdout or "").strip()
                 err = (result.stderr or "").strip()
 

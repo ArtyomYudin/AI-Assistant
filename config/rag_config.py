@@ -112,7 +112,7 @@ class RAGConfig(BaseSettings):
 
     # History
     USE_REDIS_HISTORY: bool = True
-    MAX_HISTORY_MESSAGES: int = int(os.getenv("MAX_HISTORY_MESSAGES", 12))
+    MAX_HISTORY_MESSAGES: int = int(os.getenv("MAX_HISTORY_MESSAGES", 6))
     HISTORY_TTL_DAYS: int = 7
     MAX_HISTORY_TOKENS: int = int(os.getenv("MAX_HISTORY_TOKENS", 4000))  # для RAG-ветки
     MAX_TOOL_HISTORY_TOKENS: int = int(os.getenv("MAX_TOOL_HISTORY_TOKENS", 3500))  # для tool-check

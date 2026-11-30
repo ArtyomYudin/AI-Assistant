@@ -27,7 +27,11 @@ from .client import _get_client, AsyncJournalClient
 from .config import (
     QUERY_TIMEZONE, RSPAMD_TIMEOUT_S,
     POSTFIX_IDENTIFIERS, KNOWN_FINAL_STATUSES,
-    VALID_PERIODS, PERIOD_ALIASES, MAX_MESSAGES_TOKENS, MAX_UNIQUE_ADDRESSES, MAIL_ATTACH_TABLE_THRESHOLD
+    VALID_PERIODS, PERIOD_ALIASES, MAX_MESSAGES_TOKENS, MAX_UNIQUE_ADDRESSES, MAIL_ATTACH_TABLE_THRESHOLD,
+    MAX_TABLE_ROWS, INITIAL_MAX_LINES_CAP,
+    MAIL_TRACE_USE_HOURLY_BUCKETS,
+    MAIL_TRACE_HOUR_BUFFER_BEFORE_H,
+    MAIL_TRACE_HOUR_BUFFER_AFTER_H, MAIL_TRACE_MERGE_HOURLY_GAP_MIN, MAIL_TRACE_MERGE_MAX_SPAN_H,
 )
 from .parser import _parse_full_logs, _localize_timestamps
 from .patterns import RE_QID
@@ -129,13 +133,26 @@ MAIL_AUDIT_TOOL = [
                         "type": "integer",
                         "default": 15,
                         "minimum": 1,
-                        "maximum": 50,
+                        "maximum": 200,
                         "description": (
-                            "Максимум писем в messages[]. ВАЖНО: если вопрос про "
-                            "заблокированные/недоставленные — ставь limit≥5, иначе "
-                            "в messages[] попадёт только первое (часто delivered), "
-                            "а нужный rejected придётся брать из latest_rejected. "
-                            "Для «покажи список» ставь limit=10."
+                            "Сколько писем показать пользователю. Управляет "
+                            "и таблицей (side-channel), и messages[] в "
+                            "LLM-контексте.\n\n"
+                            "Выбор значения:\n"
+                            "• «покажи 10 последних» / «первые 5» — ставь "
+                            "ровно это число (10, 5).\n"
+                            "• «покажи все письма» / «покажи список» / "
+                            "«что приходило» — ставь MAX (200). Система "
+                            "сама обрежет до реального числа найденных и "
+                            "покажет плашку «Показаны N из M», если в "
+                            "журнале больше.\n"
+                            "• «сколько?» / «есть ли?» / «было ли?» — "
+                            "используй count_only=true, limit не важен.\n"
+                            "• «покажи последнее письмо» / «детали одного "
+                            "письма» — ставь 1..3.\n\n"
+                            "НЕ ставь limit=15 «по умолчанию» на вопрос "
+                            "«покажи все» — пользователь получит только "
+                            "15 строк вместо полного списка."
                         ),
                     },
                 },
@@ -184,6 +201,157 @@ async def _query_qids_batched(
             continue
         lines.extend(r)
     return lines
+
+
+def _build_hourly_trace_batches(
+    qid_timestamps: dict[str, list[str]],
+    qids: list[str],
+    buffer_before_h: int = 1,
+    buffer_after_h: int = 2,
+) -> list[tuple[list[str], list[str]]]:
+    """Группирует qid'ы по часам их появления и строит узкие окна.
+
+    Для каждого часа, в который попал хотя бы один qid, возвращает
+    (qids_в_этом_часе, ["--since", ..., "--until", ...]).
+
+    Окно = [hour_start - buffer_before_h, hour_start + 1h + buffer_after_h].
+
+    Зачем буферы:
+      - qmgr-строка (откуда берётся `from`) может быть на минуту раньше
+        smtp/delivery-строки для того же qid;
+      - rspamd пишет лог чуть раньше qmgr;
+      - deferred-повторы могут случиться в том же часе через десятки минут.
+
+    qid, появившийся в нескольких часах (например, deferred с ретраями),
+    попадёт в каждую из этих корзин — его строки достанутся из обоих
+    окон, дубликаты схлопнет `dict.fromkeys` перед `_parse_full_logs`.
+
+    Возвращает пустой список, если ни у одного qid нет валидного
+    timestamp'а — вызывающий код откатится на старое широкое окно.
+    """
+    hour_to_qids: dict[datetime, set[str]] = {}
+
+    for qid in qids:
+        for ts_str in qid_timestamps.get(qid, []):
+            try:
+                dt = datetime.strptime(ts_str, "%Y-%m-%dT%H:%M:%S%z")
+            except ValueError:
+                continue
+            hour_start = dt.astimezone(timezone.utc).replace(
+                minute=0, second=0, microsecond=0,
+            )
+            hour_to_qids.setdefault(hour_start, set()).add(qid)
+
+    result: list[tuple[list[str], list[str]]] = []
+    for hour_start, hour_qids in sorted(hour_to_qids.items()):
+        since = (hour_start - timedelta(hours=buffer_before_h)).strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
+        )
+        until = (hour_start + timedelta(hours=1 + buffer_after_h)).strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
+        )
+        result.append((
+            sorted(hour_qids),
+            ["--since", since, "--until", until],
+        ))
+    return result
+
+
+def _merge_hourly_batches(
+    batches: list[tuple[list[str], list[str]]],
+    max_gap_min: int = 60,
+    max_span_h: int = 12,
+) -> list[tuple[list[str], list[str]]]:
+    """Сливает смежные часовые бакеты в более широкие окна.
+
+    Каждая часовая корзина — окно [hour-1h, hour+2h] = 4 часа. Соседние
+    корзины перекрываются на 3 часа → journalctl многократно читает одни
+    и те же строки. Merge превращает «N корзин × 4ч» в «1 окно × (N+3)ч».
+
+    Для busy mailbox с 53 qid'ами размазанными по 5 дням это даёт
+    31 бакет → 18 батчей, 124ч → 78ч чтения журнала.
+
+    max_gap_min — максимальный зазор между until предыдущего и since
+    следующего, при котором ещё сливаем. 60 минут — это «слить часы
+    в пределах одного окна разброса». Если бакеты разнесены на >1ч
+    (например, письма в 10:00 и 18:00) — не сливаем, иначе одно
+    огромное окно прочитает лишние 8ч.
+    max_span_h — максимальный span одного merged-окна в часах. Останавливает
+    merge, если окно уже широкое: иначе один merged-бакет на 54ч с 43 qid'ами
+    внутри `_query_qids_batched` разбивается на 4 подбатча, каждый из которых
+    читает все 54ч. 0 = без ограничения (осторожно: I/O растёт линейно).
+    """
+    if not batches:
+        return []
+
+    def _parse(s: str) -> datetime:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S UTC").replace(
+            tzinfo=timezone.utc
+        )
+
+    parsed: list[tuple[list[str], datetime, datetime]] = []
+    malformed: list[tuple[list[str], list[str]]] = []
+
+    for qids, ta in batches:
+        try:
+            since = _parse(ta[1])
+            until = _parse(ta[3])
+        except (IndexError, ValueError):
+            malformed.append((qids, ta))
+            continue
+        parsed.append((qids, since, until))
+
+    parsed.sort(key=lambda x: x[1])
+
+    merged: list[tuple[list[str], datetime, datetime]] = []
+    for qids, since, until in parsed:
+        if merged:
+            last_qids, last_since, last_until = merged[-1]
+            gap_min = (since - last_until).total_seconds() / 60.0
+            new_until = max(last_until, until)
+            new_span_h = (new_until - last_since).total_seconds() / 3600.0
+            # Сливаем только если (а) gap маленький И (б) span не
+            # превысит лимит. max_span_h=0 → без ограничения.
+            span_ok = (max_span_h <= 0) or (new_span_h <= max_span_h)
+            if gap_min <= max_gap_min and span_ok:
+                merged[-1] = (
+                    sorted(set(last_qids) | set(qids)),
+                    last_since,
+                    new_until,
+                )
+                continue
+        merged.append((qids, since, until))
+
+    result: list[tuple[list[str], list[str]]] = []
+    for qids, since, until in merged:
+        result.append((
+            qids,
+            [
+                "--since", since.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "--until", until.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            ],
+        ))
+    result.extend(malformed)
+    return result
+
+
+def _combined_rspamd_window(
+    batches: list[tuple[list[str], list[str]]],
+    fallback: list[str],
+) -> list[str]:
+    """Склеивает окна всех батчей в один общий для rspamd-запроса.
+
+    rspamd нельзя фильтровать по qid (нет соответствия 1:1), поэтому
+    делаем один запрос на объединённое окно вместо N запросов с
+    перекрытием. Для contiguous-корзин (12:00, 13:00, 14:00) объединение
+    даст [11:00, 17:00] вместо трёх [11:00-15:00] + [12:00-16:00] + [13:00-17:00].
+    """
+    valid = [ta for _, ta in batches if ta and len(ta) == 4]
+    if not valid:
+        return fallback
+    if len(valid) == 1:
+        return valid[0]
+    return ["--since", valid[0][1], "--until", valid[-1][3]]
 
 
 def _collect_unique_addresses(
@@ -280,8 +448,8 @@ def _build_summary(
     total: int,
     delivered: int,
     rejected: int,
-    deferred: int = 0,
-    bounced: int = 0,
+    # deferred: int = 0,
+    # bounced: int = 0,
 ) -> str:
     """
     Готовая фраза-сводка для LLM. Снижает риск галлюцинации на числовых
@@ -296,10 +464,10 @@ def _build_summary(
         parts.append(f"{delivered} доставлено")
     if rejected:
         parts.append(f"{rejected} отклонено")
-    if deferred:
-        parts.append(f"{deferred} отложено")
-    if bounced:
-        parts.append(f"{bounced} возвращено")
+    # if deferred:
+    #     parts.append(f"{deferred} отложено")
+    # if bounced:
+    #     parts.append(f"{bounced} возвращено")
 
     if not parts:
         return f"Всего {total} писем, статусы не определены"
@@ -308,6 +476,27 @@ def _build_summary(
     if rejected == total:
         return f"Всего {total} писем, все отклонены"
     return f"Всего {total} писем: " + ", ".join(parts)
+
+
+def _human_period(period: str) -> str:
+    """Переводит period в человекочитаемую фразу для заголовка таблицы.
+
+    'all' → 'за всё время', 'today' → 'за сегодня',
+    '7days' → 'за 7 дней', '2026-11-16' → 'за 16.11.2026'.
+    """
+    labels = {
+        "all": "за всё время",
+        "today": "за сегодня",
+        "yesterday": "за вчера",
+        "7days": "за 7 дней",
+    }
+    if period in labels:
+        return labels[period]
+    try:
+        dt = datetime.strptime(period, "%Y-%m-%d")
+        return f"за {dt.strftime('%d.%m.%Y')}"
+    except ValueError:
+        return period
 
 
 # ---------- Tool entrypoint ----------
@@ -338,7 +527,9 @@ async def check_mail_logs(
         limit = int(limit)
     except (TypeError, ValueError):
         limit = 15
-    limit = max(1, min(50, limit))
+    # max = MAX_TABLE_ROWS — синхронизировано со схемой (maximum: 200).
+    # Если LLM/клиент пришлёт больше — обрежем до safety cap.
+    limit = max(1, min(MAX_TABLE_ROWS, limit))
 
     time_args = _get_time_args(period)
 
@@ -362,16 +553,27 @@ async def check_mail_logs(
 
         # --- ЭТАП 1: быстрый поиск упоминаний в Postfix ---
 
-        # Для period='all' сканируем журнал с конца и берём только последние
-        # --reverse -n N останавливает journald после N матчей.
-        # N = limit * 10 (по умолчанию 150) — этого хватает на «когда последнее»
-        # и «первые N писем». Для «сколько всего за 22 дня» — невозможно
-        # без полного скана (30+с), но такой вопрос и не предполагает
-        # period='all' без явного уточнения.
-        # Минимум 50 — на случай limit=1, чтобы было что показать.
-        # Максимум 500 — чтобы не повторить 5-секундный скан.
+        # Для period='all' сканируем журнал с конца и берём только
+        # последние N строк: --reverse -n N останавливает journald после
+        # N матчей.
+        #
+        # N = MAX_TABLE_ROWS * 10 — считаем от потолка display, а не от
+        # limit, чтобы при limit=MAX=200 хватило строк журнала на 200
+        # писем (N = 2000). При limit < MAX этот запас избыточен, но
+        # безопасен: лишние строки просто отбрасываются при построении
+        # display_messages = parsed[:min(limit, MAX_TABLE_ROWS)].
+        #
+        # Защита от двух крайностей: (а) таблица пустая при
+        # MAX_TABLE_ROWS=200 и N=500 (не хватает строк на 200 писем),
+        # (б) 30-секундный SSH-скан при MAX_TABLE_ROWS=1000 и N=10000
+        # (кап INITIAL_MAX_LINES_CAP=2000).
+        #
+        # Для явных периодов (today/yesterday/7days/YYYY-MM-DD) лимит
+        # не ставится — journalctl отдаёт всё за окно, parsed ограничен
+        # самим окном.
         initial_max_lines = (
-            min(max(limit * 10, 50), 500) if period == "all" else None
+            min(max(MAX_TABLE_ROWS * 10, 500), INITIAL_MAX_LINES_CAP)
+            if period == "all" else None
         )
 
         initial_lines = await ssh.query(
@@ -406,15 +608,20 @@ async def check_mail_logs(
             return json.dumps(resp, ensure_ascii=False)
 
         # --- ЭТАП 2: подготовка trace-запроса ---
-        # Собираем qid'ы и временные границы найденных писем.
+        # Собираем qid'ы, их per-qid timestamps (для hourly bucketing),
+        # и глобальные границы (fallback для period != 'all').
         qids: set[str] = set()
+        qid_timestamps: dict[str, list[str]] = {}
         oldest_ts: Optional[str] = None
         latest_ts: Optional[str] = None
         for line in initial_lines:
             m = RE_QID.search(line)
-            if m:
-                qids.add(m.group(1))
             ts = line.split(maxsplit=1)[0] if line else ""
+            if m:
+                qid = m.group(1)
+                qids.add(qid)
+                if ts:
+                    qid_timestamps.setdefault(qid, []).append(ts)
             if ts:
                 if oldest_ts is None or ts < oldest_ts:
                     oldest_ts = ts
@@ -445,22 +652,22 @@ async def check_mail_logs(
             initial_lines, sender, recipient, known_qids=qids,
         )
 
-        # ★ COUNT_ONLY FAST PATH: пропускаем весь trace-этап.
-        #   Для вопросов «сколько?», «есть ли?», «было ли?» данные о
-        #   конкретных письмах не нужны — только счётчики (parsed_initial
-        #   уже даёт delivered_count / rejected_count по статусам из
-        #   первого запроса) и latest_* (первый элемент по каждому статусу).
+        # COUNT_ONLY FAST PATH: пропускаем весь trace-этап.
+        # Для вопросов «сколько?», «есть ли?», «было ли?» данные о
+        # конкретных письмах не нужны — только счётчики (parsed_initial
+        # уже даёт delivered_count / rejected_count по статусам из
+        # первого запроса) и latest_* (первый элемент по каждому статусу).
         #
-        #   Экономия:
-        #     - по времени: 3–5с (не запускаем trace по qid'ам)
-        #     - по контексту: 12K+ токенов → ~200–500 токенов
-        #   Раньше именно этот сценарий ронял vLLM с 400 «max context
-        #   length is 12288 tokens»: 50 писем × 30 rspamd-symbols = 12K+.
+        # Экономия:
+        #   - по времени: 3–5с (не запускаем trace по qid'ам)
+        #   - по контексту: 12K+ токенов → ~200–500 токенов
+        # Раньше именно этот сценарий ронял vLLM с 400 «max context
+        # length is 12288 tokens»: 50 писем × 30 rspamd-symbols = 12K+.
         #
-        #   include_rspamd при count_only игнорируется: score/symbols —
-        #   per-message данные, они не агрегируются в «сколько». Если
-        #   пользователю нужен spam-score — модель должна вызвать
-        #   count_only=false, include_rspamd=true, limit=1..3.
+        # include_rspamd при count_only игнорируется: score/symbols —
+        # per-message данные, они не агрегируются в «сколько». Если
+        # пользователю нужен spam-score — модель должна вызвать
+        # count_only=false, include_rspamd=true, limit=1..3.
         if count_only:
             parsed = parsed_initial
             if include_rspamd:
@@ -499,8 +706,14 @@ async def check_mail_logs(
             no_from_qids = list(visible_qids)
 
             if include_rspamd:
-                # Для rspamd обогащаем ещё и топ-N свежих (score может быть нужен
-                # и для delivered-писем). parsed_initial уже отсортирован desc.
+                # Для rspamd обогащаем ещё и топ-N свежих (score может быть
+                # нужен и для delivered-писем). parsed_initial уже отсортирован
+                # desc.
+                #
+                # Кап 50 на rspamd — независимо от limit. Trace по 200 qid
+                # = 15–20с (17 батчей × ~1.5с), неприемлемо для чата.
+                # Если в таблице окажется >50 строк, у писем вне топ-50
+                # колонки Score/Символы будут «—» — это ожидаемо, не баг.
                 sorted_with_qid = sorted(
                     (m for m in parsed_initial if m["queue_id"]),
                     key=lambda m: m["timestamp"],
@@ -516,69 +729,148 @@ async def check_mail_logs(
             needs_trace = bool(all_qids)
 
             if needs_trace and all_qids:
-                recent_qids = all_qids
-                qid_pattern = "|".join(recent_qids)
+                # HOURLY BUCKETING
+                # Для period='all' старый trace шёл одним окном на весь span
+                # initial_lines (20+ дней на проде) — journalctl читал весь лог.
+                # Группировка qid'ов по часам даёт окна [hour-1h, hour+2h]:
+                # типичный запрос = 3-5 корзин × 3ч = ~15ч журнала вместо 480ч.
+                #
+                # Для period != 'all' time_args уже узкий — bucketing не нужен.
+                hourly_batches: list[tuple[list[str], list[str]]] = []
+
+                if (
+                    MAIL_TRACE_USE_HOURLY_BUCKETS
+                    and period == "all"
+                    and qid_timestamps
+                ):
+                    raw_batches = _build_hourly_trace_batches(
+                        qid_timestamps=qid_timestamps,
+                        qids=all_qids,
+                        buffer_before_h=MAIL_TRACE_HOUR_BUFFER_BEFORE_H,
+                        buffer_after_h=MAIL_TRACE_HOUR_BUFFER_AFTER_H,
+                    )
+                    hourly_batches = _merge_hourly_batches(
+                        raw_batches,
+                        max_gap_min=MAIL_TRACE_MERGE_HOURLY_GAP_MIN,
+                        max_span_h=MAIL_TRACE_MERGE_MAX_SPAN_H,
+                    )
+                    if hourly_batches:
+                        # Реальный объём чтения журнала: для каждого merged-
+                        # батча _query_qids_batched разбивает qid'ы на
+                        # подбатчи по 12, и КАЖДЫЙ подбатч читает всё окно
+                        # целиком. Учитываем множитель ceil(len(qids)/12),
+                        # иначе лог врёт (было «72h» при реальных 234h).
+                        total_read_h = 0.0
+                        for qs, ta in hourly_batches:
+                            window_h = (
+                                datetime.strptime(ta[3], "%Y-%m-%d %H:%M:%S UTC")
+                                - datetime.strptime(ta[1], "%Y-%m-%d %H:%M:%S UTC")
+                            ).total_seconds() / 3600.0
+                            sub_batches = max(1, (len(qs) + 11) // 12)
+                            total_read_h += window_h * sub_batches
+                        logger.info(
+                            "trace: hourly bucketing %d qids → %d batches "
+                            "(merged from %d, total_read=%.0fh, buffers -%dh/+%dh)",
+                            len(all_qids), len(hourly_batches), len(raw_batches),
+                            total_read_h,
+                            MAIL_TRACE_HOUR_BUFFER_BEFORE_H,
+                            MAIL_TRACE_HOUR_BUFFER_AFTER_H,
+                        )
+                        for qs, ta in hourly_batches:
+                            logger.debug(
+                                "trace bucket: %d qids, window=%s",
+                                len(qs), ta,
+                            )
+
+                # Fallback: старое поведение (одно окно на все qid'ы).
+                if not hourly_batches:
+                    hourly_batches = [(all_qids, trace_time_args)]
+                    logger.info(
+                        "trace: single window for %d qids (period=%s)",
+                        len(all_qids), period,
+                    )
+
+                # Общий rspamd-запрос на объединённое окно всех батчей
+                # (rspamd нельзя фильтровать по qid — overlap не окупается).
+                rspamd_time_args = _combined_rspamd_window(
+                    hourly_batches, trace_time_args
+                )
 
                 if include_rspamd:
-                    # Запускаем оба trace параллельно: asyncssh открывает
-                    # независимые channel'ы на одном TCP, время = max(postfix, rspamd),
-                    # а не сумма. return_exceptions=True — чтобы падение одного
-                    # не убивало второй (graceful degradation).
-                    postfix_task = _query_qids_batched(
-                        ssh,
-                        units=["postfix@-.service"],
-                        time_args=trace_time_args,
-                        qids=all_qids,
-                        batch_size=12,
-                        identifiers=POSTFIX_IDENTIFIERS,
-                    )
-                    # rspamd-trace ограничен RSPAMD_TIMEOUT_S снаружи. Внутри
-                    # query() есть свой SSH_QUERY_TIMEOUT=20 на conn.run; если
-                    # он сработает первым — вернётся RuntimeError("timeout"),
-                    # если внешний — asyncio.TimeoutError. Оба считаем таймаутом.
+                    # Postfix: одна задача на корзину (с фильтром по qid).
+                    postfix_tasks = [
+                        _query_qids_batched(
+                            ssh,
+                            units=["postfix@-.service"],
+                            time_args=ta,
+                            qids=qs,
+                            batch_size=12,
+                            identifiers=POSTFIX_IDENTIFIERS,
+                        )
+                        for qs, ta in hourly_batches
+                    ]
+                    # Rspamd: один запрос на объединённое окно.
                     rspamd_task = asyncio.wait_for(
                         ssh.query(
                             units=["rspamd.service"],
-                            time_args=trace_time_args,
-                            # Простой литерал — PCRE справляется за один проход.
-                            # Лишние строки (чужие qid) отфильтрует _parse_full_logs
-                            # по known_qids. Alternation вида ".*(qid1|qid2|...)"
-                            # здесь был бы в разы медленнее.
+                            time_args=rspamd_time_args,
                             grep_pattern="rspamd_task_write_log",
                         ),
                         timeout=RSPAMD_TIMEOUT_S,
                     )
-                    postfix_trace, rspamd_trace = await asyncio.gather(
-                        postfix_task, rspamd_task, return_exceptions=True,
+
+                    n_postfix = len(postfix_tasks)
+                    results = await asyncio.gather(
+                        *postfix_tasks, rspamd_task, return_exceptions=True,
                     )
 
                     trace_lines: list[str] = []
-                    if isinstance(postfix_trace, Exception):
-                        logger.warning("postfix trace failed: %s", postfix_trace)
-                    else:
-                        trace_lines.extend(postfix_trace)
+                    for i, r in enumerate(results[:n_postfix]):
+                        if isinstance(r, Exception):
+                            logger.warning(
+                                "postfix trace bucket %d failed: %s", i, r,
+                            )
+                        else:
+                            trace_lines.extend(r)
 
-                    if isinstance(rspamd_trace, Exception):
-                        if isinstance(rspamd_trace, (asyncio.TimeoutError, TimeoutError)):
+                    rspamd_result = results[n_postfix]
+                    if isinstance(rspamd_result, Exception):
+                        if isinstance(
+                                rspamd_result, (asyncio.TimeoutError, TimeoutError)
+                        ):
                             rspamd_status = "timeout"
                         else:
                             rspamd_status = "error"
                         logger.warning(
                             "rspamd trace failed (%s): %s",
-                            rspamd_status, rspamd_trace,
+                            rspamd_status, rspamd_result,
                         )
                     else:
                         rspamd_status = "included"
-                        trace_lines.extend(rspamd_trace)
+                        trace_lines.extend(rspamd_result)
                 else:
-                    trace_lines = await _query_qids_batched(
-                        ssh,
-                        units=["postfix@-.service"],
-                        time_args=trace_time_args,
-                        qids=all_qids,
-                        batch_size=12,
-                        identifiers=POSTFIX_IDENTIFIERS,
+                    postfix_tasks = [
+                        _query_qids_batched(
+                            ssh,
+                            units=["postfix@-.service"],
+                            time_args=ta,
+                            qids=qs,
+                            batch_size=12,
+                            identifiers=POSTFIX_IDENTIFIERS,
+                        )
+                        for qs, ta in hourly_batches
+                    ]
+                    results = await asyncio.gather(
+                        *postfix_tasks, return_exceptions=True,
                     )
+                    trace_lines: list[str] = []
+                    for i, r in enumerate(results):
+                        if isinstance(r, Exception):
+                            logger.warning(
+                                "postfix trace bucket %d failed: %s", i, r,
+                            )
+                            continue
+                        trace_lines.extend(r)
 
                 if trace_lines:
                     unique_lines = list(dict.fromkeys(
@@ -588,14 +880,11 @@ async def check_mail_logs(
                         unique_lines, sender, recipient, known_qids=qids,
                     )
                 else:
-                    # Оба trace пусты/упали — fallback на первый запрос.
                     parsed = parsed_initial
             else:
                 # needs_trace=False — все статусы уже известны.
                 parsed = parsed_initial
                 if include_rspamd and not qids:
-                    # include_rspamd=True, но qid'ов нет (только instant_rejects
-                    # без queue ID) — rspamd-trace физически нечего искать.
                     rspamd_status = "skipped_no_qids"
 
         _localize_timestamps(parsed, QUERY_TIMEZONE)
@@ -622,11 +911,11 @@ async def check_mail_logs(
             and len(initial_lines) >= initial_max_lines
         )
 
-        # ★ COUNT_ONLY RETURN: только счётчики + latest_*, без messages[].
-        #   ~200–500 токенов вместо 12K+ для full flow на busy mailbox
-        #   (у нас был реальный кейс: 1499 писем × rspamd symbols = 12289
-        #   токенов, что ровно на 1 токен больше лимита vLLM 12288).
-        #   latest_* отдаём компактными (top-5 symbols, без null-полей).
+        # COUNT_ONLY RETURN: только счётчики + latest_*, без messages[].
+        # ~200–500 токенов вместо 12K+ для full flow на busy mailbox
+        # (у нас был реальный кейс: 1499 писем × rspamd symbols = 12289
+        # токенов, что ровно на 1 токен больше лимита vLLM 12288).
+        # latest_* отдаём компактными (top-5 symbols, без null-полей).
         if count_only:
             return json.dumps({
                 "summary": _build_summary(
@@ -651,78 +940,57 @@ async def check_mail_logs(
                 # ),
             }, ensure_ascii=False)
 
-        # ★ COMPACTION + TOKEN BUDGET для messages[]:
-        #   1. _compact_message убирает null/пустые поля и режет
-        #      rspamd_symbols до top-5 по |weight| (полное число —
-        #      в rspamd_symbols_total). Экономит 60–80% токенов на письмо.
-        #   2. Затем режем по количеству писем, чтобы уложиться в
-        #      MAX_MESSAGES_TOKENS. Считаем именно токены, а не байты/
-        #      символы: кириллица в UTF-8 занимает 2 байта на символ,
-        #      но ~2.5 символа на токен; байты не коррелируют с лимитом
-        #      vLLM (12288 токенов).
-        #   3. Минимум одно сообщение отдаём всегда — даже если оно
-        #      превышает бюджет (лучше один большой, чем пустой ответ).
-        compact_messages: list[dict] = []
-        used_tokens = 0
-        for m in parsed[:limit]:
-            cm = _compact_message(m)
-            if cm is None:
-                continue
-            cm_tokens = count_tokens(json.dumps(cm, ensure_ascii=False))
-            if compact_messages and used_tokens + cm_tokens > MAX_MESSAGES_TOKENS:
-                break
-            compact_messages.append(cm)
-            used_tokens += cm_tokens
-
-        # dedup по адресам
-        senders_top, senders_total = _collect_unique_addresses(
-            compact_messages, "from",
-        )
-        recipients_top, recipients_total = _collect_unique_addresses(
-            compact_messages, "to",
-        )
-
-        # latest_* не входят в бюджет messages[], но тоже занимают место
-        # в промпте (~100–300 токенов каждый после _compact_message).
-        # Логируем реальный расклад — пригодится при отладке «почему 400».
-        latest_tokens = sum(
-            count_tokens(json.dumps(_compact_message(x), ensure_ascii=False))
-            for x in (latest_any, latest_delivered, latest_rejected)
-            if x is not None
-        )
-        logger.debug(
-            "check_mail_logs: messages=%d (used_tokens=%d), latest_tokens=%d, "
-            "unique_senders=%d/%d, total_payload≈%d tokens",
-            len(compact_messages), used_tokens, latest_tokens,
-            len(senders_top), senders_total,
-            used_tokens + latest_tokens,
-        )
-
-        # ── ★ SIDE-CHANNEL TABLE для больших списков ──────────────
-        # Как в gateway_status: >5 писем → таблица прикрепляется к UI
-        # напрямую через side-channel, а модели отдаём только счётчики.
+        # ═══════════════════════════════════════════════════════════════
+        # DISPLAY-СПИСОК vs LLM-СПИСОК
+        # ═══════════════════════════════════════════════════════════════
+        # limit — «сколько писем показать пользователю». Управляет обоими
+        # списками:
         #
-        # Почему это решает галлюцинации: модель больше не видит 14 разных
-        # строк с timestamp/from/status — нечему перепутать. Она читает
-        # summary ("Всего 14: 9 доставлено, 5 отклонено") + latest_any —
-        # этого достаточно для ответа. Детали пользователь видит в таблице.
+        #   display_messages = parsed[:min(limit, MAX_TABLE_ROWS)]
+        #     — рендерится в side-channel-таблицу (если > threshold)
+        #     — в non-table ветке идёт как источник для messages[]
+        #
+        #   MAX_TABLE_ROWS — safety cap сверху. Согласован с maximum
+        #     в схеме tool'а (200). Защищает от limit=1000 в env или
+        #     от LLM, проигнорировавшего схему.
+        #
+        #   MAX_MESSAGES_TOKENS — второй cap, только для не-табличной
+        #     ветки. Даже при limit=15 одно письмо с 200 rspamd-symbols
+        #     может весить 3000+ токенов — тут срабатывает бюджет.
+        #
+        # Семантика плашки в attach_table:
+        #   total_available = len(parsed)  (сколько всего нашли)
+        #   rows            = display_messages (сколько показываем)
+        #   «Показаны N из M» — честно отображает разницу.
+        display_messages: list[dict] = [
+            cm for cm in (
+                _compact_message(m)
+                for m in parsed[:min(limit, MAX_TABLE_ROWS)]
+            )
+            if cm is not None
+        ]
+
+        # ── SIDE-CHANNEL TABLE для больших списков ─────────────────────
+        # Порог сравниваем по display_messages, а не по parsed: если
+        # MAX_TABLE_ROWS=200, а parsed=500, display=200 — таблица будет,
+        # 300 «хвостовых» писем в UI не попадут. Это осознанный компромисс
+        # между «показать всё» и «не рендерить 500 строк».
         #
         # Что убираем из payload: messages[] (главный источник ошибок и
-        # токенов). Что оставляем: latest_* (для «когда последнее»),
-        # unique_senders/recipients (для «от кого / кому»), by_status
-        # через summary — всё, что нужно для короткого точного ответа.
-        if len(compact_messages) > MAIL_ATTACH_TABLE_THRESHOLD:
-            # Собираем Markdown-таблицу.
-            # Колонки фиксированные + опционально rspamd, если включён.
+        # токенов). Что оставляем: summary + latest_* (для «когда последнее»),
+        # unique_senders/recipients (для «от кого / кому»). Модели этого
+        # достаточно, чтобы ответить на «сколько / когда / от кого», а
+        # детали пользователь видит в прикреплённой таблице.
+        if len(display_messages) > MAIL_ATTACH_TABLE_THRESHOLD:
             use_rspamd_cols = include_rspamd and any(
-                m.get("rspamd_score") is not None for m in compact_messages
+                m.get("rspamd_score") is not None for m in display_messages
             )
             headers = ["Время", "От", "Кому", "Статус", "Причина"]
             if use_rspamd_cols:
                 headers += ["Score", "Символы"]
 
             rows = []
-            for m in compact_messages:
+            for m in display_messages:
                 row = [
                     m.get("timestamp", ""),
                     m.get("from", "") or "—",
@@ -736,23 +1004,35 @@ async def check_mail_logs(
                     row.append(", ".join(symbols) if symbols else "—")
                 rows.append(row)
 
+            # total_available = len(parsed) — честная плашка «N из M».
+            # max_rows = MAX_TABLE_ROWS — на случай, если display_messages
+            # вдруг окажется больше лимита (не должно, но защита от
+            # изменения MAX_TABLE_ROWS в env между чтениями).
             attach_table(
-                title=f"Письма ({period}, {QUERY_TIMEZONE or 'UTC'})",
+                title=f"Письма {_human_period(period)}",
                 headers=headers,
                 rows=rows,
-                max_rows=100,
+                max_rows=MAX_TABLE_ROWS,
+                total_available=len(parsed),
+            )
+
+            # unique_* — по display_messages, чтобы совпадало с тем,
+            # что видит пользователь в таблице.
+            senders_top, senders_total = _collect_unique_addresses(
+                display_messages, "from",
+            )
+            recipients_top, recipients_total = _collect_unique_addresses(
+                display_messages, "to",
             )
 
             logger.info(
                 "check_mail_logs: attach_table triggered "
-                "(%d messages > threshold=%d), messages[] removed from LLM payload",
-                len(compact_messages), MAIL_ATTACH_TABLE_THRESHOLD,
+                "(display=%d, parsed=%d, threshold=%d, max_table_rows=%d, "
+                "scan_truncated=%s), messages[] removed from LLM payload",
+                len(display_messages), len(parsed), MAIL_ATTACH_TABLE_THRESHOLD,
+                MAX_TABLE_ROWS, scan_truncated,
             )
 
-            # Возвращаем payload без messages[].
-            # Модель получает: summary + счётчики + latest_* + unique_*.
-            # Этого достаточно для ответа на любой «покажи/сколько/когда/
-            # от кого», кроме «объясни конкретное письмо X».
             return json.dumps({
                 "summary": _build_summary(
                     total=len(parsed),
@@ -762,8 +1042,16 @@ async def check_mail_logs(
                 "total_found": len(parsed),
                 "delivered_count": delivered_count,
                 "rejected_count": rejected_count,
-                "returned": len(compact_messages),
-                "truncated": len(parsed) > len(compact_messages),
+                "shown_in_table": len(display_messages),
+                "limit_requested": limit,
+                # truncated=true ТОЛЬКО когда сработал safety cap:
+                # пользователь просил «всё» (limit >= MAX_TABLE_ROWS),
+                # но писем больше MAX_TABLE_ROWS. Если limit < len(parsed)
+                # по просьбе пользователя — truncated=false (это не обрезка,
+                # это исполнение запроса).
+                "truncated": (
+                    limit >= MAX_TABLE_ROWS and len(parsed) > MAX_TABLE_ROWS
+                ),
                 "scan_truncated": scan_truncated,
                 "period": period,
                 "timezone": QUERY_TIMEZONE or "UTC",
@@ -777,17 +1065,74 @@ async def check_mail_logs(
                 "latest_rejected": _compact_message(latest_rejected),
                 "display_mode": "attached_automatically",
                 "instruction_for_assistant": (
-                    f"Найдено {len(compact_messages)} писем. Полная таблица со "
-                    "списком БУДЕТ АВТОМАТИЧЕСКИ ПРИКРЕПЛЕНА системой сразу "
-                    "после твоего сообщения. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО перечислять "
-                    "отдельные письма в тексте — сообщи только сводку "
-                    "(сколько доставлено/отклонено, от кого последнее) и напиши, "
-                    "что полный список представлен в таблице ниже.\n\n"
-                    "Если пользователю нужны детали конкретного письма или "
-                    "объяснение причины отклонения — уточни у него и вызови "
-                    "check_mail_logs повторно с limit=1..3 и count_only=false."
+                    f"Найдено {len(parsed)} писем. Таблица с найденными "
+                    "письмами БУДЕТ АВТОМАТИЧЕСКИ ПРИКРЕПЛЕНА системой "
+                    "сразу после твоего сообщения. КАТЕГОРИЧЕСКИ "
+                    "ЗАПРЕЩЕНО перечислять отдельные письма в тексте — "
+                    "сообщи только сводку (сколько доставлено/отклонено, "
+                    "от кого последнее) и напиши, что список представлен "
+                    "в таблице ниже.\n\n"
+                    f"В таблице показано {len(display_messages)} строк "
+                    f"из {len(parsed)} найденных (limit_requested="
+                    f"{limit}). Если truncated=true — писем в журнале "
+                    "больше MAX_TABLE_ROWS, показать все в одном "
+                    "сообщении невозможно; предупреди пользователя и "
+                    "предложи уточнить period, sender или recipient.\n\n"
+                    "Если truncated=false, а показано меньше чем "
+                    "total_found — это пользователь сам ограничил число "
+                    "писем через limit. НЕ предупреждай, это норма.\n\n"
+                    "Если пользователю нужны детали конкретного письма "
+                    "или объяснение причины отклонения — уточни у него "
+                    "и вызови check_mail_logs повторно с limit=1..3 и "
+                    "count_only=false."
                 ),
             }, ensure_ascii=False)
+
+        # ═══════════════════════════════════════════════════════════════
+        # NON-TABLE ветка: messages[] уходит в LLM
+        # ═══════════════════════════════════════════════════════════════
+        # display_messages ≤ min(limit, MAX_TABLE_ROWS) и ≤
+        # MAIL_ATTACH_TABLE_THRESHOLD (мало, обычно 1–5).
+        #
+        # limit уже применён при построении display_messages
+        # (parsed[:min(limit, MAX_TABLE_ROWS)]), поэтому здесь остаётся
+        # только бюджет токенов:
+        #   MAX_MESSAGES_TOKENS — safety net от переполнения контекста.
+        #                        Одно письмо с 200 rspamd-symbols может
+        #                        весить 3000+ токенов.
+        #
+        # Минимум одно сообщение отдаём всегда, даже если оно превышает
+        # бюджет — лучше один большой, чем пустой ответ.
+        compact_messages: list[dict] = []
+        used_tokens = 0
+        for cm in display_messages:
+            cm_tokens = count_tokens(json.dumps(cm, ensure_ascii=False))
+            if compact_messages and used_tokens + cm_tokens > MAX_MESSAGES_TOKENS:
+                break
+            compact_messages.append(cm)
+            used_tokens += cm_tokens
+
+        # unique_* — по compact_messages, чтобы совпадало с messages[],
+        # которые реально видит модель.
+        senders_top, senders_total = _collect_unique_addresses(
+            compact_messages, "from",
+        )
+        recipients_top, recipients_total = _collect_unique_addresses(
+            compact_messages, "to",
+        )
+
+        latest_tokens = sum(
+            count_tokens(json.dumps(_compact_message(x), ensure_ascii=False))
+            for x in (latest_any, latest_delivered, latest_rejected)
+            if x is not None
+        )
+        logger.debug(
+            "check_mail_logs: messages=%d (used_tokens=%d), latest_tokens=%d, "
+            "unique_senders=%d/%d, total_payload≈%d tokens",
+            len(compact_messages), used_tokens, latest_tokens,
+            len(senders_top), senders_total,
+            used_tokens + latest_tokens,
+        )
 
         return json.dumps({
             "summary": _build_summary(
@@ -799,25 +1144,22 @@ async def check_mail_logs(
             "delivered_count": delivered_count,
             "rejected_count": rejected_count,
             "returned": len(compact_messages),
-            "truncated": len(parsed) > len(compact_messages),
-            # scan_truncated: true означает, что total_found — это «сколько
-            # нашли за N матчей», а не «сколько всего в журнале». Например,
-            # при total_found=465 в журнале может быть 926+ писем.
+            # truncated=true ТОЛЬКО если MAX_MESSAGES_TOKENS отрезал
+            # часть от того, что юзер/LLM запросил. display_messages
+            # уже ≤ limit (parsed[:min(limit, MAX_TABLE_ROWS)]), так
+            # что сравнение с compact_messages честно отделяет «бюджет
+            # сработал» от «юзер сам попросил меньше, чем нашлось».
+            "truncated": len(compact_messages) < len(display_messages),
+            # scan_truncated: true означает, что total_found — это
+            # «сколько нашли за N матчей», а не «сколько всего в журнале».
             "scan_truncated": scan_truncated,
             "period": period,
             "timezone": QUERY_TIMEZONE or "UTC",
-            # rspamd_status отражает фактическое состояние rspamd-данных,
-            # а не просто эхо параметра include_rspamd. Если "timeout" или
-            # "error" — score/symbols в messages будут None/[].
             "rspamd_status": rspamd_status,
-            # Сводка по адресам — для «от кого?» / «кому?» без дублей
             "unique_senders": senders_top,
             "unique_senders_total": senders_total,
             "unique_recipients": recipients_top,
             "unique_recipients_total": recipients_total,
-            # Прямые ответы на «когда последнее». Модели не надо самой
-            # искать первый delivered в messages. Компактные — без
-            # rspamd_symbols (top-5) и без null-полей.
             "latest_any": _compact_message(latest_any),
             "latest_delivered": _compact_message(latest_delivered),
             "latest_rejected": _compact_message(latest_rejected),

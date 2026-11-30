@@ -62,23 +62,46 @@ def attach_table(
     headers: list[str],
     rows: list[list[Any]],
     max_rows: int = 200,
+    total_available: Optional[int] = None,
 ) -> None:
-    """Универсальный рендер Markdown-таблицы для любых больших списков."""
-    total_count = len(rows)
-    if total_count == 0:
+    """Универсальный рендер Markdown-таблицы для любых больших списков.
+
+    total_available — сколько всего записей реально доступно у вызывающего.
+    Может быть больше len(rows), если вызывающий уже обрезал rows по своему
+    лимиту (например, parsed[:MAX_TABLE_ROWS] при parsed=465). Без этого
+    параметра attach_table видит только len(rows) и рисует «Показаны первые
+    N из N» — то есть врёт, что список полный.
+
+    Плашка «N из M» срабатывает в двух случаях:
+      - rows > max_rows           → рендерим max_rows, пишем «первые max_rows из real_total»
+      - real_total > len(rows)    → рендерим всё, пишем «len(rows) из real_total»
+    """
+    shown = len(rows)
+    if shown == 0:
         return
+
+    real_total = total_available if total_available is not None else shown
 
     truncated_note = ""
     display_rows = rows
-    if total_count > max_rows:
-        truncated_note = f"\n\n*Показаны первые {max_rows} записей из {total_count}.*"
+    # Заголовок и трейлер не должны дублировать счётчик:
+    #   "### Письма (898 шт.)" + "*Показаны 200 из 898.*" — 898 дважды.
+    # Счётчик в заголовке — только если список полный (нет трейлера).
+    if shown > max_rows:
         display_rows = rows[:max_rows]
+        truncated_note = f"\n\n*Показаны первые {max_rows} из {real_total}.*"
+        header_text = f"### {title}"
+    elif real_total > shown:
+        truncated_note = f"\n\n*Показаны {shown} из {real_total} найденных.*"
+        header_text = f"### {title}"
+    else:
+        header_text = f"### {title} ({real_total} шт.)"
 
     def _esc(val: Any) -> str:
         return str(val).replace("|", "\\|").replace("\n", " ").strip()
 
     lines = [
-        f"### {title} ({total_count} шт.)",
+        header_text,
         "",
         "| " + " | ".join(_esc(h) for h in headers) + " |",
         "| " + " | ".join([":---"] * len(headers)) + " |",
