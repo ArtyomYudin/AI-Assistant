@@ -335,9 +335,9 @@ services:
       - LOG_LEVEL=DEBUG
       - MODE=hybrid
       - LLM_MAX_TOKEN=2048
-      - LLM_TEMPERATURE=0.7
-      - LLM_PRESENCE_PENALTY=0.4
-      - LLM_FREQUENCY_PENALTY=0.2
+      - LLM_TEMPERATURE=0.2
+      - LLM_PRESENCE_PENALTY=0.0
+      - LLM_FREQUENCY_PENALTY=0.0
       - LLM_TOP_P=0.8
       - LLM_TOP_K=20
       - K=6
@@ -378,9 +378,9 @@ services:
       - LOG_LEVEL=DEBUG
       - MODE=hybrid
       - LLM_MAX_TOKEN=2048
-      - LLM_TEMPERATURE=0.7
-      - LLM_PRESENCE_PENALTY=0.4
-      - LLM_FREQUENCY_PENALTY=0.2
+      - LLM_TEMPERATURE=0.2
+      - LLM_PRESENCE_PENALTY=0.0
+      - LLM_FREQUENCY_PENALTY=0.0
       - LLM_TOP_P=0.8
       - LLM_TOP_K=20
       - K=6
