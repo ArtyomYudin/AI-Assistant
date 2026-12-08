@@ -6,7 +6,7 @@ from pypsrp.wsman import WSMan
 # ── Конфигурация (все параметры через env) ─────────────────────
 AD_URI = os.getenv("EXCHANGE_AD_URI", "ldaps://rosamund.center-inform.ru")
 AD_BASE_DN = os.getenv("EXCHANGE_AD_BASE_DN", "DC=center-inform,DC=ru")
-EXCHANGE_HOST = os.getenv("EXCHANGE_HOST", "kitana.center-inform.ru")
+EXCHANGE_HOST = os.getenv("EXCHANGE_HOST", "")
 
 # Add-RoleGroupMember "View-Only Organization Management" -Member "svc_ai_assistant"
 
