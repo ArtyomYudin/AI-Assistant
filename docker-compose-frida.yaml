@@ -97,7 +97,6 @@ services:
       - /dev/dri:/dev/dri
     group_add:
       - video
-      - render
     ipc: host
     shm_size: "16gb"
     environment:
