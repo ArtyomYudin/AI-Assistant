@@ -115,6 +115,20 @@ def _normalize(obj: Any) -> Any:
             for k, v in items_iter:
                 if k not in merged:
                     merged[k] = _normalize(v)
+        # ── Exchange-обёртки после Select-Object ──
+        # ByteQuantifiedSize через Select-Object приходит как PSCustomObject
+        # {IsUnlimited: bool, Value: "30.39 MB (...)"} БЕЗ ToString.
+        # tool.py ожидает строку, а не dict — иначе free_space сломается.
+        if "IsUnlimited" in merged and "Value" in merged:
+            return merged["Value"]
+
+        # ADObjectId / ADRecipient через Select-Object — {RawIdentity,
+        # SecurityIdentifier, ...}. Возвращаем RawIdentity (человекочитаемое
+        # имя, например "NT AUTHORITY\SELF" или "n.orlov@center-inform.ru").
+        if "RawIdentity" in merged:
+            return str(merged["RawIdentity"])
+
+        return merged
         return merged
 
     # ── Fallback ToString для прочих обёрток ──

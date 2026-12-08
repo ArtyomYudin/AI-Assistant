@@ -56,6 +56,8 @@ def _get_time_args(period: str) -> list[str]:
             ]
         if period == "7days":
             return ["--since", "7 days ago"]
+        if period == "30days":
+            return ["--since", "30 days ago"]
         if exact_date is not None:
             next_day = exact_date + timedelta(days=1)
             return [
@@ -80,6 +82,8 @@ def _get_time_args(period: str) -> list[str]:
                 "--until", _utc(today)]
     if period == "7days":
         return ["--since", _utc(now - timedelta(days=7))]
+    if period == "30days":
+        return ["--since", _utc(now - timedelta(days=30))]
     if exact_date is not None:
         since = exact_date.replace(tzinfo=tz)
         until = since + timedelta(days=1)

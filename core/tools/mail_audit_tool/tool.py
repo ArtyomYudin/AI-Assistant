@@ -32,6 +32,7 @@ from .config import (
     MAIL_TRACE_USE_HOURLY_BUCKETS,
     MAIL_TRACE_HOUR_BUFFER_BEFORE_H,
     MAIL_TRACE_HOUR_BUFFER_AFTER_H, MAIL_TRACE_MERGE_HOURLY_GAP_MIN, MAIL_TRACE_MERGE_MAX_SPAN_H,
+    MAIL_INITIAL_MAX_LINES_EXPLICIT,
 )
 from .parser import _parse_full_logs, _localize_timestamps
 from .patterns import RE_QID
@@ -108,22 +109,23 @@ MAIL_AUDIT_TOOL = [
                     },
                     "period": {
                         "type": "string",
-                        "pattern": r"^(today|yesterday|7days|all|[0-9]{4}-[0-9]{2}-[0-9]{2})$",
+                        "pattern": r"^(today|yesterday|7days|30days|all|[0-9]{4}-[0-9]{2}-[0-9]{2})$",
                         "default": "all",
                         "description": (
                             "Период поиска. Выбирай строго по смыслу вопроса:\n"
-                            "• 'today' / 'yesterday' / '7days' — ТОЛЬКО если пользователь "
-                            "явно назвал период: «сегодня», «вчера», «за неделю», "
-                            "«за последние 7 дней».\n"
+                            "• 'today' / 'yesterday' / '7days' / '30days' — ТОЛЬКО если пользователь "
+                            "явно назвал период: «сегодня», «вчера», «за неделю», «за месяц», "
+                            "«за 30 дней».\n"
                             "• 'YYYY-MM-DD' — конкретная дата (например, '2026-11-16'), если в вопросе названо число.\n"
-                            "• 'all' — ВСЕГДА, если в вопросе нет явной даты. Сюда относятся:\n"
-                            "  – «приходило ли письмо от X»\n"
-                            "  – «когда последний раз приходило письмо от X»\n"
-                            "  – «есть ли письма от X»\n"
-                            "  – «было ли что-то от X»\n"
-                            "  – «последнее письмо от X»\n"
-                            "  НЕ используй 'today' по умолчанию — это главная ошибка. "
-                            "Если сомневаешься — выбирай 'all'."
+                            "• 'all' — ВСЕГДА, если в вопросе нет явной даты...\n"
+                            "  НЕ используй 'today'/'7days' по умолчанию — это главная ошибка. "
+                            "Если сомневаешься — выбирай 'all'.\n\n"
+                            "СООТВЕТСТВИЕ ФОРМУЛИРОВОК:\n"
+                            "• «за месяц» / «за последний месяц» / «за 30 дней» → '30days' "
+                            "(НЕ '7days'!)\n"
+                            "• «за неделю» / «за 7 дней» → '7days'\n"
+                            "• «за квартал» / «за 3 месяца» → 'all' (нет '90days', используй 'all' "
+                            "с предупреждением, что может быть медленно)"
                         ),
                     },
                     "count_only": {
@@ -715,11 +717,11 @@ async def check_mail_logs(
         # Для явных периодов (today/yesterday/7days/YYYY-MM-DD) лимит
         # не ставится — journalctl отдаёт всё за окно, parsed ограничен
         # самим окном.
-        initial_max_lines = (
-            min(max(MAX_TABLE_ROWS * 10, 500), INITIAL_MAX_LINES_CAP)
-            if period == "all" else None
-        )
-
+        if period == "all":
+            # 'all' — период не ограничен, жёсткий cap от таймаута
+            initial_max_lines = INITIAL_MAX_LINES_CAP  # 2000
+        else:
+            initial_max_lines = MAIL_INITIAL_MAX_LINES_EXPLICIT
         initial_lines = await ssh.query(
             units=["postfix@-.service"],
             time_args=time_args,

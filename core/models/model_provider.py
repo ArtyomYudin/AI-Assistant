@@ -116,7 +116,7 @@ class ModelProvider:
         """Лёгкий LLM только для решения «нужен ли инструмент»."""
         if self._tool_check_llm is None:
             self._tool_check_llm = self.llm_with_tools.bind(
-                max_tokens=64,
+                max_tokens=256,
                 temperature=0.0,
                 presence_penalty=0.0,
                 frequency_penalty=0.0,

@@ -149,6 +149,45 @@ def _attach_and_payload(
     return payload
 
 
+def _add_ad_warnings(
+    data: dict,
+    *,
+    fio: str,
+    email: str,
+    ad_found: bool,
+    ad_active: bool | None,
+    ad_locked: bool | None,
+    login: str | None = None,
+) -> dict:
+    """Добавляет warning-поля в data при проблемах с УЗ в AD.
+
+    Вызывается в каждой specific-user ветке. Деактивированная УЗ —
+    частая причина «ящик есть, но письма не читаются». Модель должна
+    упомянуть это, даже если вопрос был про размер/права/архив.
+
+    Для shared-ящиков (ad_found=False) — не warning, а note: ящик
+    есть, УЗ нет, это норма.
+    """
+    if not ad_found:
+        data["note_ad_missing"] = (
+            f"УЗ для {email} не найдена в AD. Это общий ящик, алиас или "
+            f"контакт — норма, не ошибка. Ящик в Exchange существует."
+        )
+        return data
+
+    if ad_active is False:
+        who = fio or login or email
+        data["warning"] = (
+            f"УЗ {who} деактивирована в AD (is_active=false). "
+            f"Почтовый ящик существует, но пользователь не может войти. "
+            f"ОБЯЗАТЕЛЬНО упомяни это в ответе как предупреждение."
+        )
+    if ad_locked:
+        who = fio or login or email
+        data["warning_locked"] = f"УЗ {who} заблокирована (lockout)."
+    return data
+
+
 def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
     """Точка входа для tool-call от модели.
 
@@ -500,6 +539,12 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
                 "archive_quota_limit": arch_quota_raw,
                 "archive_free_space": free_space(arch_size, arch_quota_raw) if arch_enabled else None,
             }
+            data = _add_ad_warnings(
+                data,
+                fio=fio, email=email,
+                ad_found=ad_found, ad_active=ad_active, ad_locked=ad_locked,
+                login=ad_user.get("login") if ad_user else None,
+            )
             return json.dumps(data, ensure_ascii=False, default=str)
 
         # ── permissions (specific user) — inline если ≤ INLINE_THRESHOLD ──
@@ -550,7 +595,7 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
 
             total = len(full_access) + len(send_as)
             if total <= INLINE_THRESHOLD:
-                return json.dumps({
+                data = {
                     "email": email,
                     "ad_account_found": ad_found,
                     "ad_account_active": ad_active,
@@ -558,7 +603,20 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
                     "full_access": full_access,
                     "send_as": send_as,
                     "total_permissions": total,
-                }, ensure_ascii=False)
+                }
+                if total == 0:
+                    data["note"] = (
+                        "Явных делегированных прав нет — только встроенные "
+                        "(SELF, SYSTEM, администраторы Exchange). Это нормальный "
+                        "ответ, а не ошибка. Сообщи пользователю «явных прав нет»."
+                    )
+                data = _add_ad_warnings(
+                    data,
+                    fio=fio, email=email,
+                    ad_found=ad_found, ad_active=ad_active, ad_locked=ad_locked,
+                    login=ad_user.get("login") if ad_user else None,
+                )
+                return json.dumps(data, ensure_ascii=False)
 
             rows = (
                 [[p["User"], "FullAccess", p["Rights"]] for p in full_access] +
@@ -569,12 +627,12 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
                 headers=["Пользователь", "Тип права", "Детали"],
                 rows=rows,
                 total=total,
-                extra={
-                    "email": email,
-                    "ad_account_found": ad_found,
-                    "ad_account_active": ad_active,
-                    "ad_account_locked": ad_locked,
-                },
+                extra=_add_ad_warnings(
+                    {"email": email},
+                    fio=fio, email=email,
+                    ad_found=ad_found, ad_active=ad_active, ad_locked=ad_locked,
+                    login=ad_user.get("login") if ad_user else None,
+                ),
             )
             return json.dumps(payload, ensure_ascii=False)
 
@@ -601,6 +659,12 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
                 "forward_to": forward_to,
                 "keep_copy_in_mailbox": bool(mb.get("DeliverToMailboxAndForward")),
             }
+            data = _add_ad_warnings(
+                data,
+                fio=fio, email=email,
+                ad_found=ad_found, ad_active=ad_active, ad_locked=ad_locked,
+                login=ad_user.get("login") if ad_user else None,
+            )
             return json.dumps(data, ensure_ascii=False)
 
         # ── client_access (specific user) ──────────────────────
@@ -627,6 +691,12 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
                 "imap_enabled": bool(cas.get("ImapEnabled")),
                 "pop_enabled": bool(cas.get("PopEnabled")),
             }
+            data = _add_ad_warnings(
+                data,
+                fio=fio, email=email,
+                ad_found=ad_found, ad_active=ad_active, ad_locked=ad_locked,
+                login=ad_user.get("login") if ad_user else None,
+            )
             return json.dumps(data, ensure_ascii=False)
 
         # ── last_logon (specific user) — только время, без IP ──
@@ -656,6 +726,12 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
                 "note": "Exchange хранит только время входа. IP-адрес в Exchange "
                         "недоступен — требуется парсинг IIS-логов (W3SVC1).",
             }
+            data = _add_ad_warnings(
+                data,
+                fio=fio, email=email,
+                ad_found=ad_found, ad_active=ad_active, ad_locked=ad_locked,
+                login=ad_user.get("login") if ad_user else None,
+            )
             return json.dumps(data, ensure_ascii=False, default=str)
 
         else:

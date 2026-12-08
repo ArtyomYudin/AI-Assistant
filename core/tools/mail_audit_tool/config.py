@@ -47,13 +47,19 @@ KNOWN_FINAL_STATUSES = {
     "rejected_at_connection", "rejected_by_filter",
 }
 
-VALID_PERIODS = {"today", "yesterday", "7days", "all"}
+VALID_PERIODS = {"today", "yesterday", "7days", "30days", "all"}
+
 PERIOD_ALIASES = {
     "сегодня": "today",
     "вчера": "yesterday",
     "7дней": "7days",
     "7 дней": "7days",
     "неделя": "7days",
+    "месяц": "30days",
+    "за месяц": "30days",
+    "30 дней": "30days",
+    "30дней": "30days",
+    "последние 30 дней": "30days",
     "всё": "all",
     "все": "all",
     "all time": "all",
@@ -113,6 +119,12 @@ MAX_TABLE_ROWS = int(os.getenv("MAIL_MAX_TABLE_ROWS", "200"))
 # применяется — там journalctl отдаёт все матчи за окно, и полный
 # parsed уже ограничен самим окном.
 INITIAL_MAX_LINES_CAP = int(os.getenv("MAIL_INITIAL_MAX_LINES_CAP", "2000"))
+
+# today / yesterday / 7days / 30days / YYYY-MM-DD — окно ограничено,
+# но серверный wrapper journal без -n применяет свой default ~5500
+# строк. Явный большой -n обходит этот default.
+# 200000 строк ≈ 54000 писем — с запасом на любой реальный объём.
+MAIL_INITIAL_MAX_LINES_EXPLICIT = int(os.getenv("MAIL_INITIAL_MAX_LINES_EXPLICIT", "200000"))
 
 # ── Hourly trace bucketing ─────────────────────────
 # При period='all' trace-запросы раньше шли одним широким окном на весь

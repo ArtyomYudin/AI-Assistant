@@ -26,6 +26,31 @@ from .patterns import (
 )
 
 
+
+# Служебные слова Postfix, которые регексп может принять за qid.
+# Postfix пишет "warning:", "connect from", "lost connection", "timeout"
+# в тех же строках, что и qid — но перед ними "postfix/<unit>[pid]: ".
+# Исключаем: не похожи на hex-формат (обычно 5-12 hex-заглавных).
+_FAKE_QIDS = frozenset({
+    "warning", "connect", "lost", "timeout", "disconnect",
+    "message", "queue", "discard", "error", "fatal", "panic",
+})
+
+def _looks_like_real_qid(qid: str) -> bool:
+    """Postfix qid — обычно только заглавные hex (0-9A-F), 5-15 символов.
+    Исключаем служебные слова (warning, connect, ...) и слишком длинные.
+    """
+    if not qid or len(qid) < 5 or len(qid) > 20:
+        return False
+    if qid.lower() in _FAKE_QIDS:
+        return False
+    # Qid — заглавные hex. Если есть строчные буквы — это не qid
+    # (кроме первого символа — бывают исключения).
+    if not qid[0].isupper() and not qid[0].isdigit():
+        return False
+    return True
+
+
 def _extract_qid(line: str, known_qids: Optional[set[str]] = None) -> Optional[str]:
     """Извлекает queue ID из postfix или rspamd строки.
 
@@ -36,7 +61,9 @@ def _extract_qid(line: str, known_qids: Optional[set[str]] = None) -> Optional[s
     """
     m = RE_QID.search(line)
     if m:
-        return m.group(1)
+        qid = m.group(1)
+        if _looks_like_real_qid(qid):
+            return qid
     if "rspamd" in line.lower():
         if known_qids:
             for qid in known_qids:
@@ -44,7 +71,9 @@ def _extract_qid(line: str, known_qids: Optional[set[str]] = None) -> Optional[s
                     return qid
         m = RE_RSPAMD_QID.search(line)
         if m:
-            return m.group(1)
+            qid = m.group(1)
+            if _looks_like_real_qid(qid):
+                return qid
     return None
 
 
