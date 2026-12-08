@@ -108,8 +108,7 @@ services:
       --host 0.0.0.0
       --port 8001
       -ngl 99
-      -mmap 0
-      -dio
+      -lm dio
       -fa 1
       -np 2
       -c 24576
