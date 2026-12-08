@@ -84,6 +84,46 @@ services:
       - apparmor=unconfined
     restart: unless-stopped
 
+llama-server:
+    image: mxxm/mx-llama.cpp:gfx906
+    container_name: llm-llama
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    volumes:
+      - /storage/models:/models:ro
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    ipc: host
+    shm_size: "16gb"
+    environment:
+      - HIP_VISIBLE_DEVICES=0
+    command: >
+      llama-server
+      -m /models/t-tech/T-lite-it-2.1-GGUF/T-lite-it-2.1-Q8_0.gguf
+      --alias t-lite-it-2.1
+      --host 0.0.0.0
+      --port 8001
+      -ngl 99
+      --no-mmap
+      -dio
+      -fa 1
+      -np 2
+      -c 24576
+      -ctk q8_0
+      -ctv q8_0
+      -cb
+      -b 2048
+      -ub 512
+      --jinja
+      --cache-reuse 256
+      --metrics
+      
+
 #  llm:
 #    build:
 #      context: ./docker/llama_cpp
