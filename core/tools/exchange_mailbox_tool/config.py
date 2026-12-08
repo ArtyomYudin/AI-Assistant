@@ -11,7 +11,7 @@ EXCHANGE_HOST = os.getenv("EXCHANGE_HOST", "kitana.center-inform.ru")
 # Add-RoleGroupMember "View-Only Organization Management" -Member "svc_ai_assistant"
 
 SVC_USER = os.getenv("EXCHANGE_SVC_USER", "CENTER-INFORM\\svc_ai_assistant")
-SVC_PASS = os.getenv("EXCHANGE_SVC_PASS", "AjUDv3Kz180R")  # ОБЯЗАТЕЛЬНО в .env
+SVC_PASS = os.getenv("EXCHANGE_SVC_PASS", "")  # ОБЯЗАТЕЛЬНО в .env
 
 # ── Пороги ──────────────────────────────────────────────────────
 # INLINE_THRESHOLD — до какого размера список отдаём модели целиком
