@@ -5,7 +5,7 @@ from typing import Any
 from ldap3 import Server, Connection, SUBTREE
 from ldap3.utils.conv import escape_filter_chars
 
-from exchange_mailbox_tool.config import AD_URI, AD_BASE_DN, SVC_USER, SVC_PASS
+from ..exchange_mailbox_tool.config import AD_URI, AD_BASE_DN, SVC_USER, SVC_PASS
 
 logger = logging.getLogger(__name__)
 
