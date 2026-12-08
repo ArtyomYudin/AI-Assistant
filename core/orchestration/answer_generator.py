@@ -35,7 +35,7 @@ from core.models.rate_limiter import LLMRateLimiter, RateLimitExceeded
 from core.tools.context import set_current_tool_call_id, pop_attachments_for_calls, run_tool_calls_with_attachments
 from core.tools.executor import ToolExecutor
 from core.common.text import count_tokens, count_msg_tokens, truncate_text_by_tokens
-
+from core.tools.hints import format_tool_hint
 
 logger = logging.getLogger(__name__)
 
@@ -142,30 +142,77 @@ class AnswerGenerator:
 
     # ── Tool-check ───────────────────────────────────────────────
 
+    # async def _tool_check(
+    #     self,
+    #     question: str,
+    #     hist: List[BaseMessage],
+    #     user_id: str,
+    # ) -> tuple[Optional[BaseMessage], List[BaseMessage]]:
+    #     truncated_tool_hist = self.prompts.truncate_history_safe(
+    #         hist, self.config.MAX_TOOL_HISTORY_TOKENS
+    #     )
+    #     # Используем единый счётчик с tool_calls — иначе AIMessage с
+    #     # tool_calls занижает бюджет и попадает в LLM с переполнением.
+    #     tool_hist_tokens = sum(
+    #         count_msg_tokens(m, include_role=True) for m in truncated_tool_hist
+    #     )
+    #     logger.debug(
+    #         f"[{user_id}] 🧠 Tool-check история сжата: {len(truncated_tool_hist)}/"
+    #         f"{len(hist)} сообщений ({tool_hist_tokens} токенов)"
+    #     )
+    #
+    #     tool_messages: List[BaseMessage] = [
+    #         SystemMessage(content=self.config.QA_PROMPT_TOOL_CHECK_SYSTEM),
+    #         *truncated_tool_hist,
+    #         HumanMessage(content=question),
+    #     ]
+    #
+    #     try:
+    #         first_response = await self.models.tool_check_llm.ainvoke(tool_messages)
+    #         return first_response, tool_messages
+    #     except Exception as e:
+    #         logger.exception(f"[{user_id}] ❌ Ошибка tool-check: {e}")
+    #         return None, tool_messages
+
+
     async def _tool_check(
-        self,
-        question: str,
-        hist: List[BaseMessage],
-        user_id: str,
+            self,
+            question: str,
+            hist: List[BaseMessage],
+            user_id: str,
     ) -> tuple[Optional[BaseMessage], List[BaseMessage]]:
-        truncated_tool_hist = self.prompts.truncate_history_safe(
-            hist, self.config.MAX_TOOL_HISTORY_TOKENS
-        )
-        # Используем единый счётчик с tool_calls — иначе AIMessage с
-        # tool_calls занижает бюджет и попадает в LLM с переполнением.
-        tool_hist_tokens = sum(
-            count_msg_tokens(m, include_role=True) for m in truncated_tool_hist
-        )
-        logger.debug(
-            f"[{user_id}] 🧠 Tool-check история сжата: {len(truncated_tool_hist)}/"
-            f"{len(hist)} сообщений ({tool_hist_tokens} токенов)"
-        )
+        # Hint из отдельного хранилища (см. _tool_flow, где он пишется).
+        # НЕ из messages[] — это позволяет не ломать RAG-контекст.
+        try:
+            last_tool_call_hint = self.history_factory(user_id).get_last_tool_hint()
+        except Exception as e:
+            logger.warning("[%s] hint unavailable: %s", user_id, e)
+            last_tool_call_hint = None
 
         tool_messages: List[BaseMessage] = [
             SystemMessage(content=self.config.QA_PROMPT_TOOL_CHECK_SYSTEM),
-            *truncated_tool_hist,
-            HumanMessage(content=question),
         ]
+
+        if last_tool_call_hint:
+            tool_messages.append(SystemMessage(content=(
+                f"Предыдущий успешный tool_call (контекст темы, НЕ данные):\n"
+                f"  {last_tool_call_hint}\n\n"
+                "Если ТЕКУЩИЙ вопрос — продолжение той же темы (другой субъект, "
+                "другой период, другой статус) — вызови ТОТ ЖЕ инструмент, "
+                "пересмотрев параметры под текущий вопрос.\n"
+                "НЕ копируй значения из hint — они относятся к прошлому субъекту. "
+                "Для нового субъекта возьми ФИО/email из текущего вопроса."
+            )))
+
+        tool_messages.append(HumanMessage(content=question))
+
+        tool_hist_tokens = sum(
+            count_msg_tokens(m, include_role=True) for m in tool_messages
+        )
+        logger.debug(
+            f"[{user_id}] 🧠 Tool-check: hint+topic "
+            f"({tool_hist_tokens} tok, hint={bool(last_tool_call_hint)})"
+        )
 
         try:
             first_response = await self.models.tool_check_llm.ainvoke(tool_messages)
@@ -238,6 +285,19 @@ class AnswerGenerator:
                 "[%s] tool-flow: attachments collected (%d chars)",
                 user_id, len(attached_markdown),
             )
+
+        # Сохраняем hint последнего tool_call для следующего turn'а.
+        # Делаем это ДО стриминга ответа: даже если LLM упадёт, следующий
+        # вопрос должен знать «о чём был прошлый запрос» (hint — это про
+        # tool_call, а не про ответ).
+        if first_response.tool_calls:
+            try:
+                tc0 = first_response.tool_calls[0]
+                hint = format_tool_hint(tc0["name"], tc0.get("args") or {})
+                self.history_factory(user_id).set_last_tool_hint(hint)
+                logger.debug("[%s] tool-flow: hint saved: %s", user_id, hint)
+            except Exception as e:
+                logger.warning("[%s] tool-flow: save hint failed: %s", user_id, e)
 
         yield {"type": "status", "text": "🧠 Формирую ответ...\n"}
 
@@ -496,23 +556,40 @@ class AnswerGenerator:
         # Если tool-check сгенерировал осмысленный ответ, но без tool_calls —
         # используем его как «черновик», на который опирается основная LLM.
 
+        # if preliminary_answer and len(preliminary_answer) >= 30:
+        #     # ВАЖНО: это НЕ «факты». Роутер не проверял данные инструментом
+        #     # и не смотрел в [Контекст]. Это свободный текст 8B-модели,
+        #     # который может содержать выдуманные IP/hostname/модели.
+        #     # Использовать как черновик только для структуры/переформулировки,
+        #     # не как источник конкретных значений.
+        #     messages.insert(-1, SystemMessage(content=(
+        #         "Черновик от роутера (НЕ факты, НЕ проверено):\n"
+        #         f"{preliminary_answer}\n\n"
+        #         "Используй только для понимания структуры ответа. IP/hostname/"
+        #         "модели/числа бери ТОЛЬКО из [Контекста] или ToolMessage. "
+        #         "Противоречие — прав [Контекст]."
+        #     )))
+        #     logger.info(
+        #         "[%s] rag-flow: preliminary_answer добавлен (%d chars)",
+        #         user_id, len(preliminary_answer),
+        #     )
+
+        _has_context = bool(context and context.strip())
+        _allow_preliminary = _has_context or self.config.MODE == "llm_only"
+
         if preliminary_answer and len(preliminary_answer) >= 30:
-            # ВАЖНО: это НЕ «факты». Роутер не проверял данные инструментом
-            # и не смотрел в [Контекст]. Это свободный текст 8B-модели,
-            # который может содержать выдуманные IP/hostname/модели.
-            # Использовать как черновик только для структуры/переформулировки,
-            # не как источник конкретных значений.
-            messages.insert(-1, SystemMessage(content=(
-                "Черновик от роутера (НЕ факты, НЕ проверено):\n"
-                f"{preliminary_answer}\n\n"
-                "Используй только для понимания структуры ответа. IP/hostname/"
-                "модели/числа бери ТОЛЬКО из [Контекста] или ToolMessage. "
-                "Противоречие — прав [Контекст]."
-            )))
-            logger.info(
-                "[%s] rag-flow: preliminary_answer добавлен (%d chars)",
-                user_id, len(preliminary_answer),
-            )
+            if not _allow_preliminary:
+                logger.warning(
+                    "[%s] rag-flow: preliminary отброшен — retrieval пуст, "
+                    "tool_call роутер не сделал. Вероятная галлюцинация по аналогии.",
+                    user_id,
+                )
+            else:
+                messages.insert(-1, SystemMessage(content=(
+                    "Черновик от роутера (НЕ факты):\n"
+                    f"{preliminary_answer}\n\n"
+                    "Используй для структуры. Значения — только из [Контекста]/ToolMessage."
+                )))
 
         log_prompt_stats(user_id, messages, branch="RAG")
         log_full_messages(user_id, messages, branch="RAG")

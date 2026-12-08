@@ -62,6 +62,7 @@ class RedisChatHistory(BaseChatMessageHistory):
         self.ttl = timedelta(days=ttl_days)  # TTL в секундах
         self.max_messages = max_messages  # ограничение
 
+
     def add_message(self, message):
         """Добавляет сообщение. Сохраняет tool_calls и tool_call_id."""
         msg_data = {
@@ -88,6 +89,7 @@ class RedisChatHistory(BaseChatMessageHistory):
             pipe.execute()
         except Exception as e:
             logger.warning("Ошибка при сохранении сообщения в Redis: %s", e)
+
 
     def get_messages(self) -> List:
         """Восстанавливает сообщения с tool_calls и tool_call_id."""
@@ -133,8 +135,43 @@ class RedisChatHistory(BaseChatMessageHistory):
             return []
 
 
+    def set_last_tool_hint(self, hint: str | None) -> None:
+        """Сохраняет hint последнего успешного tool_call.
+
+        Хранится в отдельном Redis-ключе f"{self.key}:hint" (string).
+        НЕ в self.key (это list — история) и НЕ в hash (тип ключа уже
+        занят list'ом, hset вернёт WRONGTYPE).
+        TTL = TTL истории — hint живёт столько же, сколько контекст,
+        и исчезает вместе с ним.
+        """
+        hint_key = f"{self.key}:hint"
+        try:
+            if hint:
+                self.redis_client.set(
+                    hint_key, hint, ex=int(self.ttl.total_seconds()),
+                )
+            else:
+                self.redis_client.delete(hint_key)
+        except Exception as e:
+            logger.warning("Ошибка при сохранении hint в Redis: %s", e)
+
+
+    def get_last_tool_hint(self) -> str | None:
+        """Читает hint последнего tool_call или None, если его нет.
+
+        decode_responses=True → клиент вернёт str, не bytes. .decode() не нужен.
+        """
+        hint_key = f"{self.key}:hint"
+        try:
+            return self.redis_client.get(hint_key)
+        except Exception as e:
+            logger.warning("Ошибка при чтении hint из Redis: %s", e)
+            return None
+
+
     def clear(self):
         self.redis_client.delete(self.key)
+
 
     def close(self) -> None:
         """Закрывает connection pool клиента. Вызывать из RAGCore.close()."""
@@ -142,6 +179,7 @@ class RedisChatHistory(BaseChatMessageHistory):
             self.redis_client.close()
         except Exception as e:
             logger.debug("RedisChatHistory.close() failed: %s", e)
+
 
     @classmethod
     def merge(cls, src_session: str, dst_session: str, **kwargs) -> int:

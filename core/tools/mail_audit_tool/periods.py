@@ -17,9 +17,7 @@
 """Границы периода → аргументы --since/--until для journalctl."""
 from datetime import datetime, timedelta, timezone
 
-from .config import QUERY_TIMEZONE
-
-VALID_PERIODS = frozenset({"today", "yesterday", "7days", "all"})
+from .config import QUERY_TIMEZONE, VALID_PERIODS
 
 
 def _parse_exact_date(period: str) -> datetime | None:

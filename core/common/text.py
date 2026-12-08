@@ -46,12 +46,12 @@ def _resolve_model_path() -> Optional[str]:
     2. config.RAGConfig.LLM_MODEL_PATH (если поле добавлено)
     3. None — тогда используется fallback
     """
-    path = os.getenv("LLM_MODEL_PATH")
+    path = os.getenv("LLM_MODEL_TOKENIZER_PATH")
     if path:
         return path
 
     try:
-        return get_config().LLM_MODEL_PATH
+        return get_config().LLM_MODEL_TOKENIZER_PATH
     except Exception:
         return None
 

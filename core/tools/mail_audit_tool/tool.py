@@ -36,6 +36,7 @@ from .config import (
 from .parser import _parse_full_logs, _localize_timestamps
 from .patterns import RE_QID
 from .periods import _get_time_args, is_valid_period
+from ..shared.ad_resolver import resolve_ad_user
 
 # count_tokens — реальная метрика для vLLM (лимит 12288 токенов).
 # Байты и символы некоррелированы с токенами: кириллица 2 байта/символ
@@ -52,16 +53,27 @@ MAIL_AUDIT_TOOL = [
         "function": {
             "name": "check_mail_logs",
             "description": (
-                "Ищет письма в логах почтового сервера (Postfix + Rspamd) по "
-                "отправителю и/или получателю. Для каждого письма возвращает: "
-                "timestamp, queue_id, from, to (список получателей), status "
-                "(delivered / bounced / deferred / rejected_by_filter / "
+                "Ищет конкретные письма в ИСТОРИИ логов Postfix + Rspamd по "
+                "отправителю и/или получателю за период. Для каждого письма "
+                "возвращает: timestamp, queue_id, from, to (список получателей), "
+                "status (delivered / bounced / deferred / rejected_by_filter / "
                 "rejected_at_connection), reason отказа, rspamd-данные (если "
                 "запрошены), а также latest_any / latest_delivered / latest_rejected "
                 "— для ответа «когда было последнее».\n\n"
-                "Подходит для любых вопросов про почту: «приходило ли от X», "
-                "«кому отправлял X», «что на info@», «когда последнее», "
-                "«почему заблокировано», «какой spam-score»."
+                "НЕ используй для: текущего размера очереди на шлюзе (это "
+                "check_gateway_status), состояния ящика/УЗ: размер, квота, архив, "
+                "права, переадресация, OWA/ActiveSync (это get_exchange_mailbox_info).\n\n"
+                "Триггеры: «приходило ли», «когда последнее», «было ли», "
+                "«почему заблокировано», «какой spam-score», «кому отправлял», "
+                "«что на info@».\n\n"
+                "sender/recipient принимают email, домен или ФИО — ФИО резолвится "
+                "в email через Active Directory автоматически.\n\n"
+                "Примеры маппинга:\n"
+                "• «письма ОТ Орлова» → sender='Орлов'\n"
+                "• «письма НА Орлова» / «письма Орлову» → recipient='Орлов'\n"
+                "• «приходили ли Юдину» → recipient='Юдин'\n"
+                "• «что отправлял Иванов» → sender='Иванов'\n"
+                "• «письма на info@» → recipient='info@center-inform.ru'"
             ),
             "parameters": {
                 "type": "object",
@@ -69,24 +81,34 @@ MAIL_AUDIT_TOOL = [
                     "sender": {
                         "type": "string",
                         "description": (
-                            "Email-адрес или домен отправителя. Заполняй, когда "
-                            "пользователь называет автора письма: «от X», «что "
-                            "отправлял X», «кому писал X». Оставь пустым, если "
-                            "вопрос только про получателя."
+                            "ОТПРАВИТЕЛЬ (автор письма). "
+                            "Маркеры в вопросе: «ОТ кого», «ОТ X», «что отправлял X», "
+                            "«кто писал», «X отправлял», «исходящие от X». "
+                            "Примеры: «письма от Юдина» → sender='Юдин'. "
+                            "«Что отправлял Иванов» → sender='Иванов'. "
+                            "Если в вопросе НЕТ предлога «от» и не спрашивается «кто отправлял» — "
+                            "скорее всего это recipient, а НЕ sender. "
+                            "Принимает email, домен или ФИО. ФИО резолвится в email через AD. "
+                            "Оставь пустым, если вопрос только про получателя."
                         ),
                     },
                     "recipient": {
                         "type": "string",
                         "description": (
-                            "Email-адрес или домен получателя. Заполняй, когда "
-                            "пользователь называет адресата: «на info@», «приходило "
-                            "ли X-у», «писал ли кто-то на X». Оставь пустым, если "
-                            "вопрос только про отправителя."
+                            "ПОЛУЧАТЕЛЬ (адресат письма). "
+                            "Маркеры в вопросе: «НА X», «НА адрес X», «X получил», "
+                            "«приходили ли X», «входящие для X», «письма ДЛЯ X», «К X». "
+                            "Примеры: «письма на Орлова» → recipient='Орлов'. "
+                            "«Приходили ли письма Юдину?» → recipient='Юдин'. "
+                            "«Что на info@?» → recipient='info@center-inform.ru'. "
+                            "«На адрес Орлова Николая» → recipient='Орлов Николай'. "
+                            "Принимает email, домен или ФИО. ФИО резолвится через AD. "
+                            "Оставь пустым, если вопрос только про отправителя."
                         ),
                     },
                     "period": {
                         "type": "string",
-                        "pattern": r"^(today|yesterday|7days|all|\d{4}-\d{2}-\d{2})$",
+                        "pattern": r"^(today|yesterday|7days|all|[0-9]{4}-[0-9]{2}-[0-9]{2})$",
                         "default": "all",
                         "description": (
                             "Период поиска. Выбирай строго по смыслу вопроса:\n"
@@ -112,8 +134,7 @@ MAIL_AUDIT_TOOL = [
                             "delivered_count, rejected_count) и latest_*, без массива messages. "
                             "Используй для вопросов «сколько?», «есть ли?», «было ли?», "
                             "«приходило ли?» — когда нужен факт/количество, а не список писем. "
-                            "Экономит 10–15K токенов. Для «покажи последние» / «что приходило» "
-                            "оставляй false."
+                            "Для «покажи последние» / «что приходило» оставляй false."
                         ),
                     },
                     "include_rspamd": {
@@ -124,9 +145,34 @@ MAIL_AUDIT_TOOL = [
                             "Устанавливай true ТОЛЬКО если пользователь явно спрашивает про "
                             "спам: «какой spam-score», «какие rules сработали», «почему "
                             "rspamd заблокировал», «какой вес у письма». "
+                            "«Заблокировано» / «отклонено» — это про status письма, НЕ про "
+                            "rspamd. Для таких вопросов оставляй false. "
                             "Для всех остальных вопросов («приходило ли», «когда последнее», "
-                            "«было ли что-то», «доставлено ли») — оставляй false. "
-                            "Это в 5–10 раз быстрее."
+                            "«было ли что-то», «доставлено ли») — тоже false."
+                        ),
+                    },
+                    "status_filter": {
+                        "type": "string",
+                        "enum": ["all", "rejected", "delivered"],
+                        "default": "all",
+                        "description": (
+                            "Фильтр по статусу письма. Работает с count_only=true "
+                            "(счётчики только по отфильтрованным) и с count_only=false "
+                            "(список только отфильтрованных).\n\n"
+                            "КАЖДЫЙ ВОПРОС — НЕЗАВИСИМЫЙ. Если пользователь СМЕНИЛ требование "
+                            "(«покажи все» после «покажи заблокированные»), ОБЯЗАТЕЛЬНО "
+                            "смени status_filter:\n"
+                            "• «покажи все», «все письма», «весь список», «что приходило» "
+                            "→ 'all' (не 'rejected'!)\n"
+                            "• «заблокированные», «отклонённые», «спам», «отвергнутые» "
+                            "→ 'rejected'\n"
+                            "• «доставленные», «дошли», «прошли» → 'delivered'\n"
+                            "НЕ наследуй значение из предыдущего tool_call — оценивай "
+                            "текущий вопрос.\n\n"
+                            "• 'rejected' — включает rejected_by_filter + rejected_at_connection.\n"
+                            "• 'delivered' — только доставленные.\n"
+                            "• 'all' — по умолчанию, если пользователь просит «все» или "
+                            "статус не важен."
                         ),
                     },
                     "limit": {
@@ -138,21 +184,23 @@ MAIL_AUDIT_TOOL = [
                             "Сколько писем показать пользователю. Управляет "
                             "и таблицей (side-channel), и messages[] в "
                             "LLM-контексте.\n\n"
+                            "КАЖДЫЙ ВОПРОС — НЕЗАВИСИМЫЙ. Если пользователь СМЕНИЛ "
+                            "требование («покажи все» после «покажи 10»), ОБЯЗАТЕЛЬНО "
+                            "смени limit — НЕ наследуй значение из предыдущего "
+                            "tool_call.\n\n"
                             "Выбор значения:\n"
-                            "• «покажи 10 последних» / «первые 5» — ставь "
-                            "ровно это число (10, 5).\n"
-                            "• «покажи все письма» / «покажи список» / "
-                            "«что приходило» — ставь MAX (200). Система "
-                            "сама обрежет до реального числа найденных и "
-                            "покажет плашку «Показаны N из M», если в "
-                            "журнале больше.\n"
-                            "• «сколько?» / «есть ли?» / «было ли?» — "
-                            "используй count_only=true, limit не важен.\n"
-                            "• «покажи последнее письмо» / «детали одного "
-                            "письма» — ставь 1..3.\n\n"
-                            "НЕ ставь limit=15 «по умолчанию» на вопрос "
-                            "«покажи все» — пользователь получит только "
-                            "15 строк вместо полного списка."
+                            "• «покажи все», «весь список», «все письма», "
+                            "«полностью», «что приходило за…» → 200 (MAX). "
+                            "НЕ оставляй 15 по умолчанию — пользователь получит "
+                            "15 строк вместо полного списка.\n"
+                            "• «покажи 10 последних» / «первые 5» / «последние N» "
+                            "→ ровно N (10, 5).\n"
+                            "• «покажи последнее письмо» / «детали одного письма» "
+                            "→ 1..3.\n"
+                            "• «сколько?» / «есть ли?» / «было ли?» — используй "
+                            "count_only=true, limit не важен.\n\n"
+                            "Система сама обрежет до реального числа найденных и "
+                            "покажет плашку «Показаны N из M», если в журнале больше."
                         ),
                     },
                 },
@@ -162,6 +210,61 @@ MAIL_AUDIT_TOOL = [
     }
 ]
 
+
+def _resolve_mail_filter(value: str | None) -> tuple[str | None, dict | None]:
+    """ФИО/логин → email через AD, email/домен — как есть.
+
+    Возвращает (resolved_value, error_dict):
+      - email/домен (содержит @ или точку) → (value, None)
+      - ФИО/логин + AD нашёл 1 → (email, None)
+      - ФИО/логин + AD нашёл 2+ → (None, error с candidates)
+      - ФИО/логин + AD не нашёл → (value, None) — не ломаем, пробуем
+                                  grep по строке как есть (может быть домен)
+    """
+    if not value:
+        return None, None
+
+    value = value.strip()
+
+    # Явный email — не резолвим (даже если содержит @ в необычном месте)
+    if "@" in value:
+        return value, None
+
+    # Похоже на домен: "mail.ru", "spam.example.com" — не резолвим,
+    # это не ФИО. Простая эвристика: точка + tld в конце.
+    if "." in value and not value[0].isupper():
+        return value, None
+
+    # Пробуем AD
+    try:
+        result = resolve_ad_user(value)
+    except Exception as e:
+        logger.warning("AD resolve failed for %r: %s", value, e)
+        return value, None   # не ломаем запрос, идём с исходной строкой
+
+    if "error" in result:
+        # Несколько кандидатов — стоп, нужно уточнение
+        if result.get("candidates"):
+            return None, {
+                "error": result["error"],
+                "candidates": result["candidates"],
+                "hint": (
+                    f"Уточните, кто имеется в виду, или укажите email. "
+                    f"Например: 'yudin@center-inform.ru'."
+                ),
+            }
+        # Не нашли в AD — не ошибка, возможно это домен или опечатка.
+        # Пробуем grep по строке как есть — journalctl -g 'yudin' может
+        # случайно найти что-то. Хуже не будет.
+        logger.info("AD resolve: %r not found, using as-is for grep", value)
+        return value, None
+
+    email = result.get("email")
+    if not email:
+        return value, None
+
+    logger.info("AD resolve: %r → %r", value, email)
+    return email, None
 
 
 async def _query_qids_batched(
@@ -463,7 +566,9 @@ def _build_summary(
     if delivered:
         parts.append(f"{delivered} доставлено")
     if rejected:
-        parts.append(f"{rejected} отклонено")
+        # «отклонено (заблокировано)» — оба термина, чтобы модель
+        # не делала mapping "заблокировано → rejected_count" сама.
+        parts.append(f"{rejected} отклонено (заблокировано)")
     # if deferred:
     #     parts.append(f"{deferred} отложено")
     # if bounced:
@@ -474,7 +579,7 @@ def _build_summary(
     if delivered == total:
         return f"Всего {total} писем, все доставлены"
     if rejected == total:
-        return f"Всего {total} писем, все отклонены"
+        return f"Всего {total} писем, все отклонены (заблокированы)"
     return f"Всего {total} писем: " + ", ".join(parts)
 
 
@@ -499,6 +604,20 @@ def _human_period(period: str) -> str:
         return period
 
 
+def _apply_status_filter(messages: list[dict], status_filter: str) -> list[dict]:
+    """Фильтр по статусу. Работает для count_only и для full-flow одинаково.
+
+    Вызывается дважды: (1) после parsed_initial — чтобы trace обогащал
+    только нужные письма; (2) после финального parsed — потому что trace
+    пересчитывает parsed из объединённых строк и теряет фильтр.
+    """
+    if not status_filter or status_filter == "all":
+        return messages
+    if status_filter == "rejected":
+        return [m for m in messages if "rejected" in m["status"]]
+    return [m for m in messages if m["status"] == status_filter]
+
+
 # ---------- Tool entrypoint ----------
 
 async def check_mail_logs(
@@ -507,12 +626,37 @@ async def check_mail_logs(
     period: str = "all",
     include_rspamd: bool = False,
     count_only: bool = False,
+    status_filter: str = "all",
     limit: int = 15,
 ) -> str:
-    """Ищет письма в логах Postfix и Rspamd на удаленном сервере."""
+    """Ищет письма в логах Postfix и Rspamd на удаленном сервере.
+
+    sender/recipient принимают email, домен или ФИО. ФИО резолвится
+    в email через Active Directory — LLM может спросить «письма Юдину»
+    без знания точного адреса.
+    """
+
+    # ── Резолв ФИО → email через AD ──
+    sender_resolved, sender_err = _resolve_mail_filter(sender)
+    if sender_err:
+        return json.dumps(sender_err, ensure_ascii=False)
+    recipient_resolved, recipient_err = _resolve_mail_filter(recipient)
+    if recipient_err:
+        return json.dumps(recipient_err, ensure_ascii=False)
+
+    # Дальше — как раньше, но с resolved-значениями
+    sender = sender_resolved
+    recipient = recipient_resolved
+
     # Normalize period
     p = (period or "").strip().lower()
     p = PERIOD_ALIASES.get(p, p)
+    # Fallback: пустая строка (модель запуталась и передала '') — не роняем
+    # запрос, а идём с period='all'. Это безопасный default, и пользователь
+    # получит данные, а не 'invalid period' ошибку.
+    if not p:
+        logger.info("check_mail_logs: empty period → fallback to 'all'")
+        p = "all"
     if not is_valid_period(p):
         return json.dumps({
             "error": (
@@ -668,6 +812,13 @@ async def check_mail_logs(
         # per-message данные, они не агрегируются в «сколько». Если
         # пользователю нужен spam-score — модель должна вызвать
         # count_only=false, include_rspamd=true, limit=1..3.
+
+        # Фильтр ДО trace: если пользователь просит «только rejected»,
+        # не нужно обогащать delivered-письма. Для rejected/deferred/bounced/
+        # delivered все статусы в KNOWN_FINAL_STATUSES — trace вообще не
+        # запустится, экономим 3–5 сек.
+        parsed_initial = _apply_status_filter(parsed_initial, status_filter)
+
         if count_only:
             parsed = parsed_initial
             if include_rspamd:
@@ -881,11 +1032,32 @@ async def check_mail_logs(
                     )
                 else:
                     parsed = parsed_initial
+
             else:
                 # needs_trace=False — все статусы уже известны.
                 parsed = parsed_initial
                 if include_rspamd and not qids:
                     rspamd_status = "skipped_no_qids"
+
+        parsed = _apply_status_filter(parsed, status_filter)
+
+        # Письма были, но фильтр их всех отсёк — предупреждаем модель.
+        if status_filter != "all" and not parsed and initial_lines:
+            return json.dumps({
+                "total_found": 0,
+                "delivered_count": 0,
+                "rejected_count": 0,
+                "period": period,
+                "timezone": QUERY_TIMEZONE or "UTC",
+                "status_filter": status_filter,
+                "summary": f"Писем со статусом '{status_filter}' не найдено",
+                "hint": (
+                    f"За период '{period}' письма были, но ни одно не имеет "
+                    f"статус '{status_filter}'. Если пользователь хотел увидеть "
+                    f"все письма — вызови снова с status_filter='all'."
+                ),
+                "messages": [],
+            }, ensure_ascii=False)
 
         _localize_timestamps(parsed, QUERY_TIMEZONE)
 

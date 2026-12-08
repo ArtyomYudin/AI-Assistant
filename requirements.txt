@@ -19,3 +19,5 @@ docling-core
 python-jose[cryptography]
 transformers>=4.40
 asyncssh
+pypsrp
+ldap3
