@@ -84,7 +84,7 @@ services:
       - apparmor=unconfined
     restart: unless-stopped
 
-llama-server:
+  llm-llama:
     image: mxxm/mx-llama.cpp:gfx906
     container_name: llm-llama
     restart: unless-stopped
