@@ -104,7 +104,7 @@ services:
     command: >
       llama-server
       -m /models/t-tech/T-lite-it-2.1-GGUF/T-lite-it-2.1-Q8_0.gguf
-      --alias t-lite-it-2.1
+      --alias T-lite-it-2.1
       --host 0.0.0.0
       --port 8001
       -ngl 99
@@ -392,7 +392,7 @@ services:
     ports:
       - "8008:8008"
     volumes:
-      - /storage/models/pimenovdv/T-lite-it-2.1-AWQ-4bits:/models/pimenovdv/T-lite-it-2.1-AWQ-4bits:ro
+      - /storage/models/t-tech/T-lite-it-2.1-tokenizer:/models/t-tech/T-lite-it-2.1-tokenizer:ro
       - ./config/id_ed25519_mail_auditor:/app/config/id_ed25519_mail_auditor:ro
     command: >
       uvicorn api.app:app --host 0.0.0.0 --port 8008 --log-level debug
@@ -435,7 +435,7 @@ services:
       ports:
         - "7860:7860"  # Gradio по умолчанию слушает 7860
       volumes:
-        - /storage/models/pimenovdv/T-lite-it-2.1-AWQ-4bits:/models/pimenovdv/T-lite-it-2.1-AWQ-4bits:ro
+        - /storage/models/t-tech/T-lite-it-2.1-tokenizer:/models/t-tech/T-lite-it-2.1-tokenizer:ro
         - ./config/id_ed25519_mail_auditor:/app/config/id_ed25519_mail_auditor:ro
       command: python -m ui.app  # запуск Gradio-приложения
       depends_on:
