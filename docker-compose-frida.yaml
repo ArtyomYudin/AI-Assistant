@@ -372,6 +372,7 @@ services:
       - PYTHONUNBUFFERED=1
       - LOG_LEVEL=DEBUG
       - MODE=hybrid
+      - LLM_MODEL_TOKENIZER_PATH=/models/t-tech/T-lite-it-2.1-tokenizer
       - LLM_MAX_TOKEN=2048
       - LLM_TEMPERATURE=0.2
       - LLM_PRESENCE_PENALTY=0.0
@@ -417,6 +418,7 @@ services:
       - PYTHONUNBUFFERED=1
       - LOG_LEVEL=DEBUG
       - MODE=hybrid
+      - LLM_MODEL_TOKENIZER_PATH=/models/t-tech/T-lite-it-2.1-tokenizer
       - LLM_MAX_TOKEN=2048
       - LLM_TEMPERATURE=0.2
       - LLM_PRESENCE_PENALTY=0.0
@@ -434,6 +436,8 @@ services:
       - MAIL_AUDIT_SSH_HOST=ingrid.center-inform.ru
       - MAIL_AUDIT_SSH_USER=mail_auditor
       - MAIL_AUDIT_SSH_KEY=/app/config/id_ed25519_mail_auditor
+      - EXCHANGE_HOST=
+      - EXCHANGE_SVC_PASS=
       ports:
         - "7860:7860"  # Gradio по умолчанию слушает 7860
       volumes:

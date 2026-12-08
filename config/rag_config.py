@@ -52,7 +52,7 @@ class RAGConfig(BaseSettings):
     )
     LLM_MODEL_TOKENIZER_PATH: str = os.getenv(
         "LLM_MODEL_TOKENIZER_PATH",
-        "models/t-tech/T-lite-it-2.1-tokenizer",
+        "/models/t-tech/T-lite-it-2.1-tokenizer",
     )
     LLM_BASE_URL: str = "http://172.20.4.50:8001/v1"
     LLM_MAX_TOKEN: int = int(os.getenv("LLM_MAX_TOKEN", 2048))
