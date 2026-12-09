@@ -108,7 +108,6 @@ services:
       --host 0.0.0.0
       --port 8001
       -ngl 99
-      -lm dio
       -fa 1
       -np 2
       -c 24576
@@ -116,7 +115,7 @@ services:
       -ctv q8_0
       -cb
       -b 2048
-      -ub 512
+      -ub 1024
       --jinja
       --cache-reuse 256
       --metrics

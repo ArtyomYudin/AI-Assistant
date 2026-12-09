@@ -47,7 +47,7 @@ def get_mailbox_or_none(email: str) -> dict | None:
         ("Select-Object", {"Property": [
             "UseDatabaseQuotaDefaults", "ProhibitSendReceiveQuota",
             "ProhibitSendQuota", "Database",
-            "ArchiveDatabase", "ArchiveQuota",
+            "ArchiveDatabase", "ArchiveGuid", "ArchiveQuota",
             ]}),
     ], context=f"mailbox {email}")
     return as_list(mb_raw)[0] if mb_raw else None

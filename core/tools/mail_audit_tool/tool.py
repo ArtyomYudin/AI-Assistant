@@ -23,20 +23,22 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from .client import _get_client, AsyncJournalClient
+from .client import _get_client
 from .config import (
     QUERY_TIMEZONE, RSPAMD_TIMEOUT_S,
     POSTFIX_IDENTIFIERS, KNOWN_FINAL_STATUSES,
-    VALID_PERIODS, PERIOD_ALIASES, MAX_MESSAGES_TOKENS, MAX_UNIQUE_ADDRESSES, MAIL_ATTACH_TABLE_THRESHOLD,
+    VALID_PERIODS, PERIOD_ALIASES, MAX_MESSAGES_TOKENS, MAIL_ATTACH_TABLE_THRESHOLD,
     MAX_TABLE_ROWS, INITIAL_MAX_LINES_CAP,
     MAIL_TRACE_USE_HOURLY_BUCKETS,
     MAIL_TRACE_HOUR_BUFFER_BEFORE_H,
     MAIL_TRACE_HOUR_BUFFER_AFTER_H, MAIL_TRACE_MERGE_HOURLY_GAP_MIN, MAIL_TRACE_MERGE_MAX_SPAN_H,
     MAIL_INITIAL_MAX_LINES_EXPLICIT,
 )
-from .parser import _parse_full_logs, _localize_timestamps
+from .formatters import build_summary, compact_message, collect_unique_addresses
+from .parser import _parse_full_logs, _localize_timestamps, _looks_like_real_qid
 from .patterns import RE_QID
-from .periods import _get_time_args, is_valid_period
+from .periods import _get_time_args, is_valid_period, human_period
+from .trace import build_hourly_trace_batches, merge_hourly_batches, combined_rspamd_window, query_qids_batched
 from ..shared.ad_resolver import resolve_ad_user
 
 # count_tokens — реальная метрика для vLLM (лимит 12288 токенов).
@@ -45,8 +47,221 @@ from ..shared.ad_resolver import resolve_ad_user
 # бюджет messages[] считаем в токенах, а не в байтах.
 from core.common.text import count_tokens
 from ..context import attach_table
+from ..shared.email_sanitizer import sanitize_mail_arg, _DOMAIN_RE
 
 logger = logging.getLogger(__name__)
+
+# MAIL_AUDIT_TOOL = [
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "check_mail_logs",
+#             "description": (
+#                 "Ищет конкретные письма в ИСТОРИИ логов Postfix + Rspamd по "
+#                 "отправителю и/или получателю за период. Для каждого письма "
+#                 "возвращает: timestamp, queue_id, from, to (список получателей), "
+#                 "status (delivered / bounced / deferred / rejected_by_filter / "
+#                 "rejected_at_connection), reason отказа, rspamd-данные (если "
+#                 "запрошены), а также latest_any / latest_delivered / latest_rejected "
+#                 "— для ответа «когда было последнее».\n\n"
+#                 "НЕ используй для: текущего размера очереди на шлюзе (это "
+#                 "check_gateway_status), состояния ящика/УЗ: размер, квота, архив, "
+#                 "права, переадресация, OWA/ActiveSync (это get_exchange_mailbox_info).\n\n"
+#                 "Триггеры: «приходило ли», «когда последнее», «было ли», "
+#                 "«почему заблокировано», «какой spam-score», «кому отправлял», "
+#                 "«что на info@».\n\n"
+#                 "sender/recipient принимают email, домен или ФИО — ФИО резолвится "
+#                 "в email через Active Directory автоматически.\n\n"
+#                 "Примеры маппинга:\n"
+#                 "• «письма ОТ Орлова» → sender='Орлов'\n"
+#                 "• «письма НА Орлова» / «письма Орлову» → recipient='Орлов'\n"
+#                 "• «приходили ли Юдину» → recipient='Юдин'\n"
+#                 "• «что отправлял Иванов» → sender='Иванов'\n"
+#                 "• «письма на info@» → recipient='info@center-inform.ru'"
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "sender": {
+#                         "description": (
+#                             "ОТПРАВИТЕЛЬ (автор письма). "
+#                             "Маркеры в вопросе: «ОТ кого», «ОТ X», «что отправлял X», "
+#                             "«кто писал», «X отправлял», «исходящие от X».\n\n"
+#                             "ФОРМАТ ЗНАЧЕНИЯ (КРИТИЧНО):\n"
+#                             "• Email или домен — копируй БУКВА В БУКВУ на ЛАТИНИЦЕ. "
+#                             "НИКОГДА не транслитерируй и не переводи email/домен в кириллицу!\n"
+#                             "• ФИО — на русском языке (резолвится в email через AD).\n\n"
+#                             "Примеры:\n"
+#                             "• «письма от Юдина» → sender='Юдин'\n"
+#                             "• «Что отправлял Иванов» → sender='Иванов'\n"
+#                             "• «письма от a.pavlov@xcomspb.ru» → sender='a.pavlov@xcomspb.ru' "
+#                             "(НЕ 'a.павлов@xcomspb.ru'!)\n"
+#                             "• «письма с домена xcomspb.ru» → sender='xcomspb.ru'\n\n"
+#                             "Если в вопросе НЕТ предлога «от» и не спрашивается «кто отправлял» — "
+#                             "скорее всего это recipient, а НЕ sender. "
+#                             "Оставь пустым, если вопрос только про получателя."
+#                         ),
+#                         "anyOf": [
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^[a-zA-Z0-9._%+-]*@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
+#                             },
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
+#                             },
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^[А-ЯЁа-яё\s.-]+$"
+#                             },
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^$"
+#                             }
+#                         ]
+#                     },
+#                     "recipient": {
+#                         "description": (
+#                             "ПОЛУЧАТЕЛЬ (адресат письма). "
+#                             "Маркеры в вопросе: «НА X», «НА адрес X», «X получил», "
+#                             "«приходили ли X», «входящие для X», «письма ДЛЯ X», «К X».\n\n"
+#                             "ФОРМАТ ЗНАЧЕНИЯ (КРИТИЧНО):\n"
+#                             "• Email или домен — копируй БУКВА В БУКВУ на ЛАТИНИЦЕ. "
+#                             "НИКОГДА не транслитерируй и не переводи email/домен в кириллицу!\n"
+#                             "• ФИО — на русском языке (резолвится в email через AD).\n\n"
+#                             "Примеры:\n"
+#                             "• «письма на Орлова» → recipient='Орлов'\n"
+#                             "• «Приходили ли письма Юдину?» → recipient='Юдин'\n"
+#                             "• «Что на info@?» → recipient='info@center-inform.ru'\n"
+#                             "• «письма для a.pavlov@xcomspb.ru» → recipient='a.pavlov@xcomspb.ru' "
+#                             "(НЕ 'a.павлов@xcomspb.ru'!)\n"
+#                             "• «На адрес Орлова Николая» → recipient='Орлов Николай'\n\n"
+#                             "Оставь пустым, если вопрос только про отправителя."
+#                         ),
+#                         "anyOf": [
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^[a-zA-Z0-9._%+-]*@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
+#                             },
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
+#                             },
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^[А-ЯЁа-яё\s.-]+$"
+#                             },
+#                             {
+#                                 "type": "string",
+#                                 "pattern": r"^$"
+#                             }
+#                         ]
+#                     },
+#                     "period": {
+#                         "type": "string",
+#                         "pattern": r"^(today|yesterday|7days|30days|all|[0-9]{4}-[0-9]{2}-[0-9]{2})$",
+#                         "default": "all",
+#                         "description": (
+#                             "Период поиска. Выбирай строго по смыслу вопроса:\n"
+#                             "• 'today' / 'yesterday' / '7days' / '30days' — ТОЛЬКО если пользователь "
+#                             "явно назвал период: «сегодня», «вчера», «за неделю», «за месяц», "
+#                             "«за 30 дней».\n"
+#                             "• 'YYYY-MM-DD' — конкретная дата (например, '2026-11-16'), если в вопросе названо число.\n"
+#                             "• 'all' — ВСЕГДА, если в вопросе нет явной даты...\n"
+#                             "  НЕ используй 'today'/'7days' по умолчанию — это главная ошибка. "
+#                             "Если сомневаешься — выбирай 'all'.\n\n"
+#                             "СООТВЕТСТВИЕ ФОРМУЛИРОВОК:\n"
+#                             "• «за месяц» / «за последний месяц» / «за 30 дней» → '30days' "
+#                             "(НЕ '7days'!)\n"
+#                             "• «за неделю» / «за 7 дней» → '7days'\n"
+#                             "• «за квартал» / «за 3 месяца» → 'all' (нет '90days', используй 'all' "
+#                             "с предупреждением, что может быть медленно)"
+#                         ),
+#                     },
+#                     "count_only": {
+#                         "type": "boolean",
+#                         "default": False,
+#                         "description": (
+#                             "Если true — возвращает ТОЛЬКО счётчики (total_found, "
+#                             "delivered_count, rejected_count) и latest_*, без массива messages. "
+#                             "Используй для вопросов «сколько?», «есть ли?», «было ли?», "
+#                             "«приходило ли?» — когда нужен факт/количество, а не список писем. "
+#                             "Для «покажи последние» / «что приходило» оставляй false."
+#                         ),
+#                     },
+#                     "include_rspamd": {
+#                         "type": "boolean",
+#                         "default": False,
+#                         "description": (
+#                             "Включать ли данные Rspamd (score, symbols) в ответ. "
+#                             "Устанавливай true ТОЛЬКО если пользователь явно спрашивает про "
+#                             "спам: «какой spam-score», «какие rules сработали», «почему "
+#                             "rspamd заблокировал», «какой вес у письма». "
+#                             "«Заблокировано» / «отклонено» — это про status письма, НЕ про "
+#                             "rspamd. Для таких вопросов оставляй false. "
+#                             "Для всех остальных вопросов («приходило ли», «когда последнее», "
+#                             "«было ли что-то», «доставлено ли») — тоже false."
+#                         ),
+#                     },
+#                     "status_filter": {
+#                         "type": "string",
+#                         "enum": ["all", "rejected", "delivered"],
+#                         "default": "all",
+#                         "description": (
+#                             "Фильтр по статусу письма. Работает с count_only=true "
+#                             "(счётчики только по отфильтрованным) и с count_only=false "
+#                             "(список только отфильтрованных).\n\n"
+#                             "КАЖДЫЙ ВОПРОС — НЕЗАВИСИМЫЙ. Если пользователь СМЕНИЛ требование "
+#                             "(«покажи все» после «покажи заблокированные»), ОБЯЗАТЕЛЬНО "
+#                             "смени status_filter:\n"
+#                             "• «покажи все», «все письма», «весь список», «что приходило» "
+#                             "→ 'all' (не 'rejected'!)\n"
+#                             "• «заблокированные», «отклонённые», «спам», «отвергнутые» "
+#                             "→ 'rejected'\n"
+#                             "• «доставленные», «дошли», «прошли» → 'delivered'\n"
+#                             "НЕ наследуй значение из предыдущего tool_call — оценивай "
+#                             "текущий вопрос.\n\n"
+#                             "• 'rejected' — включает rejected_by_filter + rejected_at_connection.\n"
+#                             "• 'delivered' — только доставленные.\n"
+#                             "• 'all' — по умолчанию, если пользователь просит «все» или "
+#                             "статус не важен."
+#                         ),
+#                     },
+#                     "limit": {
+#                         "type": "integer",
+#                         "default": 15,
+#                         "minimum": 1,
+#                         "maximum": 200,
+#                         "description": (
+#                             "Сколько писем показать пользователю. Управляет "
+#                             "и таблицей (side-channel), и messages[] в "
+#                             "LLM-контексте.\n\n"
+#                             "КАЖДЫЙ ВОПРОС — НЕЗАВИСИМЫЙ. Если пользователь СМЕНИЛ "
+#                             "требование («покажи все» после «покажи 10»), ОБЯЗАТЕЛЬНО "
+#                             "смени limit — НЕ наследуй значение из предыдущего "
+#                             "tool_call.\n\n"
+#                             "Выбор значения:\n"
+#                             "• «покажи все», «весь список», «все письма», "
+#                             "«полностью», «что приходило за…» → 200 (MAX). "
+#                             "НЕ оставляй 15 по умолчанию — пользователь получит "
+#                             "15 строк вместо полного списка.\n"
+#                             "• «покажи 10 последних» / «первые 5» / «последние N» "
+#                             "→ ровно N (10, 5).\n"
+#                             "• «покажи последнее письмо» / «детали одного письма» "
+#                             "→ 1..3.\n"
+#                             "• «сколько?» / «есть ли?» / «было ли?» — используй "
+#                             "count_only=true, limit не важен.\n\n"
+#                             "Система сама обрежет до реального числа найденных и "
+#                             "покажет плашку «Показаны N из M», если в журнале больше."
+#                         ),
+#                     },
+#                 },
+#                 "required": [],
+#             },
+#         },
+#     }
+# ]
+
 
 MAIL_AUDIT_TOOL = [
     {
@@ -54,27 +269,14 @@ MAIL_AUDIT_TOOL = [
         "function": {
             "name": "check_mail_logs",
             "description": (
-                "Ищет конкретные письма в ИСТОРИИ логов Postfix + Rspamd по "
-                "отправителю и/или получателю за период. Для каждого письма "
-                "возвращает: timestamp, queue_id, from, to (список получателей), "
-                "status (delivered / bounced / deferred / rejected_by_filter / "
-                "rejected_at_connection), reason отказа, rspamd-данные (если "
-                "запрошены), а также latest_any / latest_delivered / latest_rejected "
-                "— для ответа «когда было последнее».\n\n"
-                "НЕ используй для: текущего размера очереди на шлюзе (это "
-                "check_gateway_status), состояния ящика/УЗ: размер, квота, архив, "
-                "права, переадресация, OWA/ActiveSync (это get_exchange_mailbox_info).\n\n"
-                "Триггеры: «приходило ли», «когда последнее», «было ли», "
-                "«почему заблокировано», «какой spam-score», «кому отправлял», "
-                "«что на info@».\n\n"
-                "sender/recipient принимают email, домен или ФИО — ФИО резолвится "
-                "в email через Active Directory автоматически.\n\n"
-                "Примеры маппинга:\n"
-                "• «письма ОТ Орлова» → sender='Орлов'\n"
-                "• «письма НА Орлова» / «письма Орлову» → recipient='Орлов'\n"
-                "• «приходили ли Юдину» → recipient='Юдин'\n"
-                "• «что отправлял Иванов» → sender='Иванов'\n"
-                "• «письма на info@» → recipient='info@center-inform.ru'"
+                "Поиск писем в логах Postfix + Rspamd за период. Возвращает: timestamp, queue_id, "
+                "from, to, status (delivered/bounced/deferred/rejected_by_filter/rejected_at_connection), "
+                "reason, rspamd (если запрошено), latest_any/delivered/rejected.\n"
+                "НЕ для: текущей очереди (check_gateway_status), настроек/квоты/архива ящика (get_exchange_mailbox_info).\n"
+                "Правила:\n"
+                "1. Укажи хотя бы sender или recipient (если оба неизвестны — уточни у пользователя).\n"
+                "2. Email/домен — СТРОГО латиницей буква в букву («от a.pavlov@xcomspb.ru» -> sender='a.pavlov@xcomspb.ru').\n"
+                "3. ФИО — на русском для поиска в AD («от Орлова» -> sender='Орлов', «Юдину» -> recipient='Юдин')."
             ),
             "parameters": {
                 "type": "object",
@@ -82,29 +284,15 @@ MAIL_AUDIT_TOOL = [
                     "sender": {
                         "type": "string",
                         "description": (
-                            "ОТПРАВИТЕЛЬ (автор письма). "
-                            "Маркеры в вопросе: «ОТ кого», «ОТ X», «что отправлял X», "
-                            "«кто писал», «X отправлял», «исходящие от X». "
-                            "Примеры: «письма от Юдина» → sender='Юдин'. "
-                            "«Что отправлял Иванов» → sender='Иванов'. "
-                            "Если в вопросе НЕТ предлога «от» и не спрашивается «кто отправлял» — "
-                            "скорее всего это recipient, а НЕ sender. "
-                            "Принимает email, домен или ФИО. ФИО резолвится в email через AD. "
-                            "Оставь пустым, если вопрос только про получателя."
+                            "ОТПРАВИТЕЛЬ («от кого», «кто писал», «исходящие от X»). "
+                            "Email/домен — латиница ('a.pavlov@xcomspb.ru'), ФИО — кириллица ('Иванов')."
                         ),
                     },
                     "recipient": {
                         "type": "string",
                         "description": (
-                            "ПОЛУЧАТЕЛЬ (адресат письма). "
-                            "Маркеры в вопросе: «НА X», «НА адрес X», «X получил», "
-                            "«приходили ли X», «входящие для X», «письма ДЛЯ X», «К X». "
-                            "Примеры: «письма на Орлова» → recipient='Орлов'. "
-                            "«Приходили ли письма Юдину?» → recipient='Юдин'. "
-                            "«Что на info@?» → recipient='info@center-inform.ru'. "
-                            "«На адрес Орлова Николая» → recipient='Орлов Николай'. "
-                            "Принимает email, домен или ФИО. ФИО резолвится через AD. "
-                            "Оставь пустым, если вопрос только про отправителя."
+                            "ПОЛУЧАТЕЛЬ («кому», «на X», «для X», «приходили ли X», «входящие»). "
+                            "Email/домен — латиница ('info@center-inform.ru'), ФИО — кириллица ('Орлов')."
                         ),
                     },
                     "period": {
@@ -112,45 +300,23 @@ MAIL_AUDIT_TOOL = [
                         "pattern": r"^(today|yesterday|7days|30days|all|[0-9]{4}-[0-9]{2}-[0-9]{2})$",
                         "default": "all",
                         "description": (
-                            "Период поиска. Выбирай строго по смыслу вопроса:\n"
-                            "• 'today' / 'yesterday' / '7days' / '30days' — ТОЛЬКО если пользователь "
-                            "явно назвал период: «сегодня», «вчера», «за неделю», «за месяц», "
-                            "«за 30 дней».\n"
-                            "• 'YYYY-MM-DD' — конкретная дата (например, '2026-11-16'), если в вопросе названо число.\n"
-                            "• 'all' — ВСЕГДА, если в вопросе нет явной даты...\n"
-                            "  НЕ используй 'today'/'7days' по умолчанию — это главная ошибка. "
-                            "Если сомневаешься — выбирай 'all'.\n\n"
-                            "СООТВЕТСТВИЕ ФОРМУЛИРОВОК:\n"
-                            "• «за месяц» / «за последний месяц» / «за 30 дней» → '30days' "
-                            "(НЕ '7days'!)\n"
-                            "• «за неделю» / «за 7 дней» → '7days'\n"
-                            "• «за квартал» / «за 3 месяца» → 'all' (нет '90days', используй 'all' "
-                            "с предупреждением, что может быть медленно)"
+                            "Период: 'today' (сегодня), 'yesterday' (вчера), '7days' (неделя/7 дней), "
+                            "'30days' (месяц/30 дней), 'YYYY-MM-DD' (точная дата), 'all' (по умолчанию, если период не назван)."
                         ),
                     },
                     "count_only": {
                         "type": "boolean",
-                        "default": False,
                         "description": (
-                            "Если true — возвращает ТОЛЬКО счётчики (total_found, "
-                            "delivered_count, rejected_count) и latest_*, без массива messages. "
-                            "Используй для вопросов «сколько?», «есть ли?», «было ли?», "
-                            "«приходило ли?» — когда нужен факт/количество, а не список писем. "
-                            "Для «покажи последние» / «что приходило» оставляй false."
+                            "true — только счётчики и latest_* (для «приходили ли», «было ли», «есть ли», «сколько»). "
+                            "false — список писем (только для «покажи», «список», «что приходило»)."
                         ),
                     },
                     "include_rspamd": {
                         "type": "boolean",
                         "default": False,
                         "description": (
-                            "Включать ли данные Rspamd (score, symbols) в ответ. "
-                            "Устанавливай true ТОЛЬКО если пользователь явно спрашивает про "
-                            "спам: «какой spam-score», «какие rules сработали», «почему "
-                            "rspamd заблокировал», «какой вес у письма». "
-                            "«Заблокировано» / «отклонено» — это про status письма, НЕ про "
-                            "rspamd. Для таких вопросов оставляй false. "
-                            "Для всех остальных вопросов («приходило ли», «когда последнее», "
-                            "«было ли что-то», «доставлено ли») — тоже false."
+                            "true ТОЛЬКО для вопросов о спам-весе/правилах rspamd («spam-score», «rules»). "
+                            "В остальных случаях — false."
                         ),
                     },
                     "status_filter": {
@@ -158,51 +324,22 @@ MAIL_AUDIT_TOOL = [
                         "enum": ["all", "rejected", "delivered"],
                         "default": "all",
                         "description": (
-                            "Фильтр по статусу письма. Работает с count_only=true "
-                            "(счётчики только по отфильтрованным) и с count_only=false "
-                            "(список только отфильтрованных).\n\n"
-                            "КАЖДЫЙ ВОПРОС — НЕЗАВИСИМЫЙ. Если пользователь СМЕНИЛ требование "
-                            "(«покажи все» после «покажи заблокированные»), ОБЯЗАТЕЛЬНО "
-                            "смени status_filter:\n"
-                            "• «покажи все», «все письма», «весь список», «что приходило» "
-                            "→ 'all' (не 'rejected'!)\n"
-                            "• «заблокированные», «отклонённые», «спам», «отвергнутые» "
-                            "→ 'rejected'\n"
-                            "• «доставленные», «дошли», «прошли» → 'delivered'\n"
-                            "НЕ наследуй значение из предыдущего tool_call — оценивай "
-                            "текущий вопрос.\n\n"
-                            "• 'rejected' — включает rejected_by_filter + rejected_at_connection.\n"
-                            "• 'delivered' — только доставленные.\n"
-                            "• 'all' — по умолчанию, если пользователь просит «все» или "
-                            "статус не важен."
+                            "Фильтр статуса (оценивай каждый вопрос заново): "
+                            "'all' — по умолчанию (если статус не указан явно); "
+                            "'rejected' — только заблокированные/отклонённые/спам; "
+                            "'delivered' — только доставленные/дошедшие."
                         ),
                     },
                     "limit": {
                         "type": "integer",
                         "default": 15,
-                        "minimum": 1,
+                        "minimum": 5,
                         "maximum": 200,
                         "description": (
-                            "Сколько писем показать пользователю. Управляет "
-                            "и таблицей (side-channel), и messages[] в "
-                            "LLM-контексте.\n\n"
-                            "КАЖДЫЙ ВОПРОС — НЕЗАВИСИМЫЙ. Если пользователь СМЕНИЛ "
-                            "требование («покажи все» после «покажи 10»), ОБЯЗАТЕЛЬНО "
-                            "смени limit — НЕ наследуй значение из предыдущего "
-                            "tool_call.\n\n"
-                            "Выбор значения:\n"
-                            "• «покажи все», «весь список», «все письма», "
-                            "«полностью», «что приходило за…» → 200 (MAX). "
-                            "НЕ оставляй 15 по умолчанию — пользователь получит "
-                            "15 строк вместо полного списка.\n"
-                            "• «покажи 10 последних» / «первые 5» / «последние N» "
-                            "→ ровно N (10, 5).\n"
-                            "• «покажи последнее письмо» / «детали одного письма» "
-                            "→ 1..3.\n"
-                            "• «сколько?» / «есть ли?» / «было ли?» — используй "
-                            "count_only=true, limit не важен.\n\n"
-                            "Система сама обрежет до реального числа найденных и "
-                            "покажет плашку «Показаны N из M», если в журнале больше."
+                            "Лимит строк: "
+                            "200 — «все/весь список/что приходило»; "
+                            "15 — по умолчанию для общих и yes/no вопросов; "
+                            "N — «последние N/первые N» (не меньше 5)."
                         ),
                     },
                 },
@@ -213,39 +350,40 @@ MAIL_AUDIT_TOOL = [
 ]
 
 
-def _resolve_mail_filter(value: str | None) -> tuple[str | None, dict | None]:
+
+def _resolve_mail_filter(
+    value: str | None,
+    user_query: str = "",
+) -> tuple[str | None, dict | None]:
     """ФИО/логин → email через AD, email/домен — как есть.
 
-    Возвращает (resolved_value, error_dict):
-      - email/домен (содержит @ или точку) → (value, None)
-      - ФИО/логин + AD нашёл 1 → (email, None)
-      - ФИО/логин + AD нашёл 2+ → (None, error с candidates)
-      - ФИО/логин + AD не нашёл → (value, None) — не ломаем, пробуем
-                                  grep по строке как есть (может быть домен)
+    user_query — исходный вопрос; нужен для сверки «какой email был
+    в вопросе» (модель иногда подменяет pavlov → ivanov или транслит).
+    Если user_query пуст — работает только транслит/чистка пробелов.
     """
     if not value:
         return None, None
 
-    value = value.strip()
+    # Санитизация: пробелы, транслит, подмена (сверка с user_query)
+    cleaned = sanitize_mail_arg(value, user_query=user_query)
+    value = cleaned if cleaned else value
 
-    # Явный email — не резолвим (даже если содержит @ в необычном месте)
+    # Явный email — не резолвим
     if "@" in value:
         return value, None
 
-    # Похоже на домен: "mail.ru", "spam.example.com" — не резолвим,
-    # это не ФИО. Простая эвристика: точка + tld в конце.
-    if "." in value and not value[0].isupper():
+    # Похоже на домен: "mail.ru", "spam.example.com"
+    if _DOMAIN_RE.match(value):
         return value, None
 
-    # Пробуем AD
+    # Пробуем AD (ФИО/логин)
     try:
         result = resolve_ad_user(value)
     except Exception as e:
         logger.warning("AD resolve failed for %r: %s", value, e)
-        return value, None   # не ломаем запрос, идём с исходной строкой
+        return value, None
 
     if "error" in result:
-        # Несколько кандидатов — стоп, нужно уточнение
         if result.get("candidates"):
             return None, {
                 "error": result["error"],
@@ -255,9 +393,6 @@ def _resolve_mail_filter(value: str | None) -> tuple[str | None, dict | None]:
                     f"Например: 'yudin@center-inform.ru'."
                 ),
             }
-        # Не нашли в AD — не ошибка, возможно это домен или опечатка.
-        # Пробуем grep по строке как есть — journalctl -g 'yudin' может
-        # случайно найти что-то. Хуже не будет.
         logger.info("AD resolve: %r not found, using as-is for grep", value)
         return value, None
 
@@ -268,342 +403,6 @@ def _resolve_mail_filter(value: str | None) -> tuple[str | None, dict | None]:
     logger.info("AD resolve: %r → %r", value, email)
     return email, None
 
-
-async def _query_qids_batched(
-    ssh: AsyncJournalClient,
-    units: list[str],
-    time_args: list[str],
-    qids: list[str],
-    batch_size: int = 12,
-    identifiers: Optional[list[str]] = None,
-) -> list[str]:
-    """Разбивает qid'ы на батчи и выполняет query параллельно.
-
-    PCRE с 50 альтернативами стоит ~6с, с 12 — ~1.5с. 4 батча по 12
-    параллельно = max(1.5с) вместо 6с.
-    """
-    if len(qids) <= batch_size:
-        return await ssh.query(
-            units=units, time_args=time_args,
-            grep_pattern="|".join(qids),
-            identifiers=identifiers,
-        )
-    batches = [
-        qids[i:i + batch_size] for i in range(0, len(qids), batch_size)
-    ]
-    results = await asyncio.gather(
-        *[ssh.query(
-            units=units, time_args=time_args,
-            grep_pattern="|".join(b),
-            identifiers=identifiers,
-        ) for b in batches],
-        return_exceptions=True,
-    )
-    lines: list[str] = []
-    for i, r in enumerate(results):
-        if isinstance(r, Exception):
-            logger.warning("trace batch %d failed: %s", i, r)
-            continue
-        lines.extend(r)
-    return lines
-
-
-def _build_hourly_trace_batches(
-    qid_timestamps: dict[str, list[str]],
-    qids: list[str],
-    buffer_before_h: int = 1,
-    buffer_after_h: int = 2,
-) -> list[tuple[list[str], list[str]]]:
-    """Группирует qid'ы по часам их появления и строит узкие окна.
-
-    Для каждого часа, в который попал хотя бы один qid, возвращает
-    (qids_в_этом_часе, ["--since", ..., "--until", ...]).
-
-    Окно = [hour_start - buffer_before_h, hour_start + 1h + buffer_after_h].
-
-    Зачем буферы:
-      - qmgr-строка (откуда берётся `from`) может быть на минуту раньше
-        smtp/delivery-строки для того же qid;
-      - rspamd пишет лог чуть раньше qmgr;
-      - deferred-повторы могут случиться в том же часе через десятки минут.
-
-    qid, появившийся в нескольких часах (например, deferred с ретраями),
-    попадёт в каждую из этих корзин — его строки достанутся из обоих
-    окон, дубликаты схлопнет `dict.fromkeys` перед `_parse_full_logs`.
-
-    Возвращает пустой список, если ни у одного qid нет валидного
-    timestamp'а — вызывающий код откатится на старое широкое окно.
-    """
-    hour_to_qids: dict[datetime, set[str]] = {}
-
-    for qid in qids:
-        for ts_str in qid_timestamps.get(qid, []):
-            try:
-                dt = datetime.strptime(ts_str, "%Y-%m-%dT%H:%M:%S%z")
-            except ValueError:
-                continue
-            hour_start = dt.astimezone(timezone.utc).replace(
-                minute=0, second=0, microsecond=0,
-            )
-            hour_to_qids.setdefault(hour_start, set()).add(qid)
-
-    result: list[tuple[list[str], list[str]]] = []
-    for hour_start, hour_qids in sorted(hour_to_qids.items()):
-        since = (hour_start - timedelta(hours=buffer_before_h)).strftime(
-            "%Y-%m-%d %H:%M:%S UTC"
-        )
-        until = (hour_start + timedelta(hours=1 + buffer_after_h)).strftime(
-            "%Y-%m-%d %H:%M:%S UTC"
-        )
-        result.append((
-            sorted(hour_qids),
-            ["--since", since, "--until", until],
-        ))
-    return result
-
-
-def _merge_hourly_batches(
-    batches: list[tuple[list[str], list[str]]],
-    max_gap_min: int = 60,
-    max_span_h: int = 12,
-) -> list[tuple[list[str], list[str]]]:
-    """Сливает смежные часовые бакеты в более широкие окна.
-
-    Каждая часовая корзина — окно [hour-1h, hour+2h] = 4 часа. Соседние
-    корзины перекрываются на 3 часа → journalctl многократно читает одни
-    и те же строки. Merge превращает «N корзин × 4ч» в «1 окно × (N+3)ч».
-
-    Для busy mailbox с 53 qid'ами размазанными по 5 дням это даёт
-    31 бакет → 18 батчей, 124ч → 78ч чтения журнала.
-
-    max_gap_min — максимальный зазор между until предыдущего и since
-    следующего, при котором ещё сливаем. 60 минут — это «слить часы
-    в пределах одного окна разброса». Если бакеты разнесены на >1ч
-    (например, письма в 10:00 и 18:00) — не сливаем, иначе одно
-    огромное окно прочитает лишние 8ч.
-    max_span_h — максимальный span одного merged-окна в часах. Останавливает
-    merge, если окно уже широкое: иначе один merged-бакет на 54ч с 43 qid'ами
-    внутри `_query_qids_batched` разбивается на 4 подбатча, каждый из которых
-    читает все 54ч. 0 = без ограничения (осторожно: I/O растёт линейно).
-    """
-    if not batches:
-        return []
-
-    def _parse(s: str) -> datetime:
-        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S UTC").replace(
-            tzinfo=timezone.utc
-        )
-
-    parsed: list[tuple[list[str], datetime, datetime]] = []
-    malformed: list[tuple[list[str], list[str]]] = []
-
-    for qids, ta in batches:
-        try:
-            since = _parse(ta[1])
-            until = _parse(ta[3])
-        except (IndexError, ValueError):
-            malformed.append((qids, ta))
-            continue
-        parsed.append((qids, since, until))
-
-    parsed.sort(key=lambda x: x[1])
-
-    merged: list[tuple[list[str], datetime, datetime]] = []
-    for qids, since, until in parsed:
-        if merged:
-            last_qids, last_since, last_until = merged[-1]
-            gap_min = (since - last_until).total_seconds() / 60.0
-            new_until = max(last_until, until)
-            new_span_h = (new_until - last_since).total_seconds() / 3600.0
-            # Сливаем только если (а) gap маленький И (б) span не
-            # превысит лимит. max_span_h=0 → без ограничения.
-            span_ok = (max_span_h <= 0) or (new_span_h <= max_span_h)
-            if gap_min <= max_gap_min and span_ok:
-                merged[-1] = (
-                    sorted(set(last_qids) | set(qids)),
-                    last_since,
-                    new_until,
-                )
-                continue
-        merged.append((qids, since, until))
-
-    result: list[tuple[list[str], list[str]]] = []
-    for qids, since, until in merged:
-        result.append((
-            qids,
-            [
-                "--since", since.strftime("%Y-%m-%d %H:%M:%S UTC"),
-                "--until", until.strftime("%Y-%m-%d %H:%M:%S UTC"),
-            ],
-        ))
-    result.extend(malformed)
-    return result
-
-
-def _combined_rspamd_window(
-    batches: list[tuple[list[str], list[str]]],
-    fallback: list[str],
-) -> list[str]:
-    """Склеивает окна всех батчей в один общий для rspamd-запроса.
-
-    rspamd нельзя фильтровать по qid (нет соответствия 1:1), поэтому
-    делаем один запрос на объединённое окно вместо N запросов с
-    перекрытием. Для contiguous-корзин (12:00, 13:00, 14:00) объединение
-    даст [11:00, 17:00] вместо трёх [11:00-15:00] + [12:00-16:00] + [13:00-17:00].
-    """
-    valid = [ta for _, ta in batches if ta and len(ta) == 4]
-    if not valid:
-        return fallback
-    if len(valid) == 1:
-        return valid[0]
-    return ["--since", valid[0][1], "--until", valid[-1][3]]
-
-
-def _collect_unique_addresses(
-    messages: list[dict],
-    field: str,
-    limit: int = MAX_UNIQUE_ADDRESSES,
-) -> tuple[list[dict], int]:
-    """Собирает уникальные адреса из поля field ('from' или 'to').
-
-    Возвращает (топ-N по частоте, всего уникальных).
-
-    Сортировка: count desc. При равенстве — порядок вставки, а messages
-    уже отсортированы desc по timestamp, значит при равной частоте
-    самый свежий отправитель будет выше.
-
-    Зачем: на вопрос «от кого эти письма?» без dedup модель получает
-    15 писем от одного support@ и отвечает «15 писем от support@...,
-    support@..., support@...» — дубли. С unique_senders — одна запись
-    с count=15.
-
-    Используется в full-flow ответе. В count_only не нужен — там нет
-    messages[] и вопрос «сколько», а не «от кого».
-    """
-    counts: dict[str, int] = {}
-    latest: dict[str, str] = {}
-    for m in messages:
-        val = m.get(field)
-        if not val:
-            continue
-        # from — строка, to — список; нормализуем к списку
-        items = val if isinstance(val, list) else [val]
-        for item in items:
-            if not item:
-                continue
-            counts[item] = counts.get(item, 0) + 1
-            if item not in latest:
-                # первое вхождение = самое свежее (messages sorted desc)
-                latest[item] = m["timestamp"]
-
-    total = len(counts)
-    sorted_addrs = sorted(counts.keys(), key=lambda k: -counts[k])
-    top = [
-        {"addr": addr, "count": counts[addr], "last_timestamp": latest[addr]}
-        for addr in sorted_addrs[:limit]
-    ]
-    return top, total
-
-
-def _compact_message(m: Optional[dict], symbols_top: int = 5) -> Optional[dict]:
-    """Компактизирует одно сообщение для отправки в LLM.
-
-    - Убирает null/пустые поля (reason, rspamd_score, rspamd_symbols).
-    - rspamd_symbols обрезает до top-N по |weight|; полное число — в
-      rspamd_symbols_total.
-    - reason обрезается до 200 символов.
-    - Экономит 60–80% токенов на письмо без потери смысла.
-    """
-    if m is None:
-        return None
-    out: dict = {
-        "timestamp": m["timestamp"],
-        "queue_id": m["queue_id"],
-    }
-    if m.get("from"):
-        out["from"] = m["from"]
-    if m.get("to"):
-        out["to"] = m["to"]
-    out["status"] = m["status"]
-
-    if m.get("reason"):
-        reason = m["reason"]
-        out["reason"] = reason[:200] + ("…" if len(reason) > 200 else "")
-
-    if m.get("rspamd_score") is not None:
-        out["rspamd_score"] = m["rspamd_score"]
-    if m.get("rspamd_action"):
-        out["rspamd_action"] = m["rspamd_action"]
-
-    syms = m.get("rspamd_symbols") or []
-    if syms:
-        def _weight(s: str) -> float:
-            try:
-                return abs(float(s.rsplit("(", 1)[1].rstrip(")")))
-            except Exception:
-                return 0.0
-        top = sorted(syms, key=_weight, reverse=True)[:symbols_top]
-        out["rspamd_symbols"] = top
-        if len(syms) > symbols_top:
-            out["rspamd_symbols_total"] = len(syms)
-    return out
-
-
-def _build_summary(
-    total: int,
-    delivered: int,
-    rejected: int,
-    # deferred: int = 0,
-    # bounced: int = 0,
-) -> str:
-    """
-    Готовая фраза-сводка для LLM. Снижает риск галлюцинации на числовых
-    полях: модель не «складывает» total/delivered/rejected в голове,
-    а читает готовый текст.
-    """
-    if total == 0:
-        return "Писем не найдено"
-
-    parts = []
-    if delivered:
-        parts.append(f"{delivered} доставлено")
-    if rejected:
-        # «отклонено (заблокировано)» — оба термина, чтобы модель
-        # не делала mapping "заблокировано → rejected_count" сама.
-        parts.append(f"{rejected} отклонено (заблокировано)")
-    # if deferred:
-    #     parts.append(f"{deferred} отложено")
-    # if bounced:
-    #     parts.append(f"{bounced} возвращено")
-
-    if not parts:
-        return f"Всего {total} писем, статусы не определены"
-    if delivered == total:
-        return f"Всего {total} писем, все доставлены"
-    if rejected == total:
-        return f"Всего {total} писем, все отклонены (заблокированы)"
-    return f"Всего {total} писем: " + ", ".join(parts)
-
-
-def _human_period(period: str) -> str:
-    """Переводит period в человекочитаемую фразу для заголовка таблицы.
-
-    'all' → 'за всё время', 'today' → 'за сегодня',
-    '7days' → 'за 7 дней', '2026-11-16' → 'за 16.11.2026'.
-    """
-    labels = {
-        "all": "за всё время",
-        "today": "за сегодня",
-        "yesterday": "за вчера",
-        "7days": "за 7 дней",
-    }
-    if period in labels:
-        return labels[period]
-    try:
-        dt = datetime.strptime(period, "%Y-%m-%d")
-        return f"за {dt.strftime('%d.%m.%Y')}"
-    except ValueError:
-        return period
 
 
 def _apply_status_filter(messages: list[dict], status_filter: str) -> list[dict]:
@@ -630,6 +429,7 @@ async def check_mail_logs(
     count_only: bool = False,
     status_filter: str = "all",
     limit: int = 15,
+    user_query: str = "",  # передан из _tool_flow, не из схемы
 ) -> str:
     """Ищет письма в логах Postfix и Rspamd на удаленном сервере.
 
@@ -638,11 +438,15 @@ async def check_mail_logs(
     без знания точного адреса.
     """
 
-    # ── Резолв ФИО → email через AD ──
-    sender_resolved, sender_err = _resolve_mail_filter(sender)
+    # ── Резолв ФИО → email через AD (с санитизацией email-багов 8B) ──
+    sender_resolved, sender_err = _resolve_mail_filter(
+        sender, user_query=user_query,
+    )
     if sender_err:
         return json.dumps(sender_err, ensure_ascii=False)
-    recipient_resolved, recipient_err = _resolve_mail_filter(recipient)
+    recipient_resolved, recipient_err = _resolve_mail_filter(
+        recipient, user_query=user_query,
+    )
     if recipient_err:
         return json.dumps(recipient_err, ensure_ascii=False)
 
@@ -765,9 +569,10 @@ async def check_mail_logs(
             ts = line.split(maxsplit=1)[0] if line else ""
             if m:
                 qid = m.group(1)
-                qids.add(qid)
-                if ts:
-                    qid_timestamps.setdefault(qid, []).append(ts)
+                if _looks_like_real_qid(qid):
+                    qids.add(qid)
+                    if ts:
+                        qid_timestamps.setdefault(qid, []).append(ts)
             if ts:
                 if oldest_ts is None or ts < oldest_ts:
                     oldest_ts = ts
@@ -819,7 +624,7 @@ async def check_mail_logs(
         # не нужно обогащать delivered-письма. Для rejected/deferred/bounced/
         # delivered все статусы в KNOWN_FINAL_STATUSES — trace вообще не
         # запустится, экономим 3–5 сек.
-        parsed_initial = _apply_status_filter(parsed_initial, status_filter)
+        # parsed_initial = _apply_status_filter(parsed_initial, status_filter)
 
         if count_only:
             parsed = parsed_initial
@@ -896,13 +701,13 @@ async def check_mail_logs(
                     and period == "all"
                     and qid_timestamps
                 ):
-                    raw_batches = _build_hourly_trace_batches(
+                    raw_batches = build_hourly_trace_batches(
                         qid_timestamps=qid_timestamps,
                         qids=all_qids,
                         buffer_before_h=MAIL_TRACE_HOUR_BUFFER_BEFORE_H,
                         buffer_after_h=MAIL_TRACE_HOUR_BUFFER_AFTER_H,
                     )
-                    hourly_batches = _merge_hourly_batches(
+                    hourly_batches = merge_hourly_batches(
                         raw_batches,
                         max_gap_min=MAIL_TRACE_MERGE_HOURLY_GAP_MIN,
                         max_span_h=MAIL_TRACE_MERGE_MAX_SPAN_H,
@@ -945,14 +750,14 @@ async def check_mail_logs(
 
                 # Общий rspamd-запрос на объединённое окно всех батчей
                 # (rspamd нельзя фильтровать по qid — overlap не окупается).
-                rspamd_time_args = _combined_rspamd_window(
+                rspamd_time_args = combined_rspamd_window(
                     hourly_batches, trace_time_args
                 )
 
                 if include_rspamd:
                     # Postfix: одна задача на корзину (с фильтром по qid).
                     postfix_tasks = [
-                        _query_qids_batched(
+                        query_qids_batched(
                             ssh,
                             units=["postfix@-.service"],
                             time_args=ta,
@@ -1003,7 +808,7 @@ async def check_mail_logs(
                         trace_lines.extend(rspamd_result)
                 else:
                     postfix_tasks = [
-                        _query_qids_batched(
+                        query_qids_batched(
                             ssh,
                             units=["postfix@-.service"],
                             time_args=ta,
@@ -1092,7 +897,7 @@ async def check_mail_logs(
         # latest_* отдаём компактными (top-5 symbols, без null-полей).
         if count_only:
             return json.dumps({
-                "summary": _build_summary(
+                "summary": build_summary(
                     total=len(parsed),
                     delivered=delivered_count,
                     rejected=rejected_count,
@@ -1104,9 +909,9 @@ async def check_mail_logs(
                 "timezone": QUERY_TIMEZONE or "UTC",
                 "rspamd_status": rspamd_status,
                 "scan_truncated": scan_truncated,
-                "latest_any": _compact_message(latest_any),
-                "latest_delivered": _compact_message(latest_delivered),
-                "latest_rejected": _compact_message(latest_rejected),
+                "latest_any": compact_message(latest_any),
+                "latest_delivered": compact_message(latest_delivered),
+                "latest_rejected": compact_message(latest_rejected),
                 "count_only": True,
                 # "note": (
                 #     "Передай пользователю счётчики. Если он попросит список — "
@@ -1138,7 +943,7 @@ async def check_mail_logs(
         #   «Показаны N из M» — честно отображает разницу.
         display_messages: list[dict] = [
             cm for cm in (
-                _compact_message(m)
+                compact_message(m)
                 for m in parsed[:min(limit, MAX_TABLE_ROWS)]
             )
             if cm is not None
@@ -1183,7 +988,7 @@ async def check_mail_logs(
             # вдруг окажется больше лимита (не должно, но защита от
             # изменения MAX_TABLE_ROWS в env между чтениями).
             attach_table(
-                title=f"Письма {_human_period(period)}",
+                title=f"Письма {human_period(period)}",
                 headers=headers,
                 rows=rows,
                 max_rows=MAX_TABLE_ROWS,
@@ -1192,10 +997,10 @@ async def check_mail_logs(
 
             # unique_* — по display_messages, чтобы совпадало с тем,
             # что видит пользователь в таблице.
-            senders_top, senders_total = _collect_unique_addresses(
+            senders_top, senders_total = collect_unique_addresses(
                 display_messages, "from",
             )
-            recipients_top, recipients_total = _collect_unique_addresses(
+            recipients_top, recipients_total = collect_unique_addresses(
                 display_messages, "to",
             )
 
@@ -1208,7 +1013,7 @@ async def check_mail_logs(
             )
 
             return json.dumps({
-                "summary": _build_summary(
+                "summary": build_summary(
                     total=len(parsed),
                     delivered=delivered_count,
                     rejected=rejected_count,
@@ -1234,9 +1039,9 @@ async def check_mail_logs(
                 "unique_senders_total": senders_total,
                 "unique_recipients": recipients_top,
                 "unique_recipients_total": recipients_total,
-                "latest_any": _compact_message(latest_any),
-                "latest_delivered": _compact_message(latest_delivered),
-                "latest_rejected": _compact_message(latest_rejected),
+                "latest_any": compact_message(latest_any),
+                "latest_delivered": compact_message(latest_delivered),
+                "latest_rejected": compact_message(latest_rejected),
                 "display_mode": "attached_automatically",
                 "instruction_for_assistant": (
                     f"Найдено {len(parsed)} писем. Таблица с найденными "
@@ -1288,15 +1093,15 @@ async def check_mail_logs(
 
         # unique_* — по compact_messages, чтобы совпадало с messages[],
         # которые реально видит модель.
-        senders_top, senders_total = _collect_unique_addresses(
+        senders_top, senders_total = collect_unique_addresses(
             compact_messages, "from",
         )
-        recipients_top, recipients_total = _collect_unique_addresses(
+        recipients_top, recipients_total = collect_unique_addresses(
             compact_messages, "to",
         )
 
         latest_tokens = sum(
-            count_tokens(json.dumps(_compact_message(x), ensure_ascii=False))
+            count_tokens(json.dumps(compact_message(x), ensure_ascii=False))
             for x in (latest_any, latest_delivered, latest_rejected)
             if x is not None
         )
@@ -1309,7 +1114,7 @@ async def check_mail_logs(
         )
 
         return json.dumps({
-            "summary": _build_summary(
+            "summary": build_summary(
                 total=len(parsed),
                 delivered=delivered_count,
                 rejected=rejected_count,
@@ -1334,9 +1139,9 @@ async def check_mail_logs(
             "unique_senders_total": senders_total,
             "unique_recipients": recipients_top,
             "unique_recipients_total": recipients_total,
-            "latest_any": _compact_message(latest_any),
-            "latest_delivered": _compact_message(latest_delivered),
-            "latest_rejected": _compact_message(latest_rejected),
+            "latest_any": compact_message(latest_any),
+            "latest_delivered": compact_message(latest_delivered),
+            "latest_rejected": compact_message(latest_rejected),
             "messages": compact_messages,
         }, ensure_ascii=False)
 

@@ -32,10 +32,11 @@ from core.common.polite_detector import PoliteDetector
 from core.orchestration.prompt_builder import PromptBuilder
 from core.orchestration.prompt_diagnostics import log_full_messages, log_prompt_stats
 from core.models.rate_limiter import LLMRateLimiter, RateLimitExceeded
-from core.tools.context import set_current_tool_call_id, pop_attachments_for_calls, run_tool_calls_with_attachments
+from core.tools.context import run_tool_calls_with_attachments
 from core.tools.executor import ToolExecutor
 from core.common.text import count_tokens, count_msg_tokens, truncate_text_by_tokens
 from core.tools.hints import format_tool_hint
+from core.tools.shared.email_sanitizer import sanitize_mail_arg
 
 logger = logging.getLogger(__name__)
 
@@ -258,10 +259,31 @@ class AnswerGenerator:
 
         tool_messages.append(first_response)
 
+        # ── Санитизация args для инструментов с email-аргументами ──
+        # Модель 8B иногда транслитерирует ('a.павлов@' вместо 'a.pavlov@'),
+        # вставляет пробелы ('s. yudin@') или подменяет редкую фамилию на
+        # частотную ('pavlov' → 'ivanov'). Санитайзер берёт канонический email
+        # из user_query, если он там есть.
 
-        # results = await asyncio.gather(
-        #     *(self.tool_executor.exec_tool(tc) for tc in first_response.tool_calls)
-        # )
+        _EMAIL_TOOLS = {"check_mail_logs"}  # расширять при добавлении новых
+
+        for tc in first_response.tool_calls:
+            if tc["name"] not in _EMAIL_TOOLS:
+                continue
+            args = dict(tc.get("args") or {})
+            for key in ("sender", "recipient"):
+                if args.get(key):
+                    original = args[key]
+                    cleaned = sanitize_mail_arg(original, user_query=question)
+                    if cleaned and cleaned != original:
+                        logger.warning(
+                            "[%s] tool_call %s.%s: %r -> %r (sanitized)",
+                            user_id, tc["name"], key, original, cleaned,
+                        )
+                        args[key] = cleaned
+            # Передаём user_query в сам инструмент (для _resolve_mail_filter)
+            args["user_query"] = question
+            tc["args"] = args
 
         # Хелпер инкапсулирует set_current_tool_call_id + exec + pop
         # внутри одной таски. ContextVar изолирован по asyncio-таске,

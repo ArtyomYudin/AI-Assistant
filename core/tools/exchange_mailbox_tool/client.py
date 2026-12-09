@@ -128,8 +128,12 @@ def _normalize(obj: Any) -> Any:
         if "RawIdentity" in merged:
             return str(merged["RawIdentity"])
 
+        # SmtpAddress после Select-Object → {Length, Local, Domain, Address, ...}
+        if "Address" in merged and "Domain" in merged:
+            return str(merged["Address"] or "")
+
         return merged
-        return merged
+
 
     # ── Fallback ToString для прочих обёрток ──
     to_string = getattr(obj, "ToString", None)
@@ -154,8 +158,8 @@ def run_cmdlets(
     for cmdlet_name, params in steps:
         ps.add_cmdlet(cmdlet_name)
         for k, v in (params or {}).items():
-            if v is True:
-                ps.add_parameter(k)
+            if isinstance(v, bool):
+                ps.add_parameter(k, v)
             elif v is not None:
                 ps.add_parameter(k, v)
 

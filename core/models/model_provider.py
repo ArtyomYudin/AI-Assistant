@@ -120,6 +120,10 @@ class ModelProvider:
                 temperature=0.0,
                 presence_penalty=0.0,
                 frequency_penalty=0.0,
+                extra_body={
+                    "top_k": 1,
+                    "repeat_penalty": 1.0,
+                },
             )
         return self._tool_check_llm
 

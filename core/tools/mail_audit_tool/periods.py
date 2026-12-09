@@ -93,3 +93,25 @@ def _get_time_args(period: str) -> list[str]:
         ]
 
     return []
+
+
+def human_period(period: str) -> str:
+    """Переводит period в человекочитаемую фразу для заголовка таблицы.
+
+    'all' → 'за всё время', 'today' → 'за сегодня',
+    '7days' → 'за 7 дней', '2026-11-16' → 'за 16.11.2026'.
+    """
+    labels = {
+        "all": "за всё время",
+        "today": "за сегодня",
+        "yesterday": "за вчера",
+        "7days": "за 7 дней",
+        "30days": "за 30 дней",
+    }
+    if period in labels:
+        return labels[period]
+    try:
+        dt = datetime.strptime(period, "%Y-%m-%d")
+        return f"за {dt.strftime('%d.%m.%Y')}"
+    except ValueError:
+        return period

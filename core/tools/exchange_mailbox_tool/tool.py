@@ -18,19 +18,85 @@ from .helpers import (
 logger = logging.getLogger(__name__)
 
 
+# EXCHANGE_MAILBOX_TOOL = [
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "get_exchange_mailbox_info",
+#             "description": (
+#                 "Данные о почтовых ящиках Exchange 2019 и УЗ в AD: статус, пароль, "
+#                 "размер и квота, архив, права (FullAccess/Send-As), переадресация, "
+#                 "OWA/ActiveSync/MAPI, время последнего входа. "
+#                 "НЕ используй для: поиска конкретных писем в истории (это "
+#                 "check_mail_logs), текущего размера очереди на шлюзе и статуса "
+#                 "служб шлюза (это check_gateway_status), tracking-логов, "
+#                 "групп рассылки."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "user_identifier": {
+#                         "type": "string",
+#                         "description": (
+#                             "Email (ivanov@center-inform.ru), логин (ivanov) или ФИО ('Иванов Иван'). "
+#                             "Примеры: 'ivanov@center-inform.ru', 'ivanov', 'Иванов Иван', 'ALL'. "
+#                             "Если вопрос про ВСЕХ пользователей ('у кого переадресация', "
+#                             "'у кого нет OWA') — строго 'ALL'. "
+#                             "НЕ используй этот инструмент для очереди на шлюзе — для неё отдельный инструмент."
+#                         ),
+#                     },
+#                     "query_type": {
+#                         "type": "string",
+#                         "enum": [
+#                             "status_and_password",
+#                             "size_and_archive",
+#                             "permissions",
+#                             "forwarding",
+#                             "client_access",
+#                             "last_logon",
+#                         ],
+#                         "description": (
+#                             "Категория данных. Значения:\n"
+#                             "- status_and_password — статус УЗ, email/логин/ФИО, дата смены пароля. "
+#                             "Поля: fio, login, email, is_active, is_locked, password_last_set. "
+#                             "Триггеры: статус, активна, заблокирована, пароль. ALL: да.\n"
+#                             "- size_and_archive — размер ящика, квота, свободное место; архив: включён/размер/свободно. "
+#                             "Поля: email, current_size, quota_limit, free_space, archive_enabled, archive_current_size, archive_quota_limit, archive_free_space. "
+#                             "Триггеры: размер, квота, место, архив, подключён. ALL: да (без размеров архива).\n"
+#                             "- permissions — FullAccess и Send-As. Поля: email, full_access, send_as. "
+#                             "Триггеры: права, доступ, full access, send-as. ALL: нет.\n"
+#                             "- forwarding — переадресация. Поля: email, forwarding_enabled, forward_to, keep_copy_in_mailbox. "
+#                             "Триггеры: переадресация, перенаправление. ALL: да.\n"
+#                             "- client_access — OWA / ActiveSync / MAPI / IMAP / POP. "
+#                             "Поля: email, active_sync_enabled, owa_enabled, mapi_enabled, "
+#                             "imap_enabled, pop_enabled. "
+#                             "Триггеры: OWA, ActiveSync, мобильный, MAPI, IMAP, POP, веб-почта. ALL: да.\n"
+#                             "- last_logon — время последнего входа (IP недоступен). "
+#                             "Поля: email, last_logon_time, last_logged_on_user_account. "
+#                             "Триггеры: последний вход, когда заходил. ALL: нет.\n"
+#                             "\n"
+#                             "Все specific-user ответы содержат поля ad_account_found (есть ли УЗ в AD), "
+#                             "ad_account_active, ad_account_locked. Для общих ящиков, алиасов и контактов "
+#                             "ad_account_found=false, ad_account_active=null — это нормально: ящик в Exchange "
+#                             "есть, но УЗ в AD для него нет. Не сообщай пользователю об ошибке в этом случае."
+#                         ),
+#                     },
+#                 },
+#                 "required": ["user_identifier", "query_type"],
+#             },
+#         },
+#     }
+# ]
+
 EXCHANGE_MAILBOX_TOOL = [
     {
         "type": "function",
         "function": {
             "name": "get_exchange_mailbox_info",
             "description": (
-                "Данные о почтовых ящиках Exchange 2019 и УЗ в AD: статус, пароль, "
-                "размер и квота, архив, права (FullAccess/Send-As), переадресация, "
-                "OWA/ActiveSync/MAPI, время последнего входа. "
-                "НЕ используй для: поиска конкретных писем в истории (это "
-                "check_mail_logs), текущего размера очереди на шлюзе и статуса "
-                "служб шлюза (это check_gateway_status), tracking-логов, "
-                "групп рассылки."
+                "Настройки и состояние ящика Exchange 2019 и УЗ в AD: статус/пароль, "
+                "размер/квота/архив, права (FullAccess/Send-As), настройка переадресации, "
+                "доступ (OWA/ActiveSync/MAPI/IMAP/POP), последний вход."
             ),
             "parameters": {
                 "type": "object",
@@ -38,11 +104,8 @@ EXCHANGE_MAILBOX_TOOL = [
                     "user_identifier": {
                         "type": "string",
                         "description": (
-                            "Email (ivanov@center-inform.ru), логин (ivanov) или ФИО ('Иванов Иван'). "
-                            "Примеры: 'ivanov@center-inform.ru', 'ivanov', 'Иванов Иван', 'ALL'. "
-                            "Если вопрос про ВСЕХ пользователей ('у кого переадресация', "
-                            "'у кого нет OWA') — строго 'ALL'. "
-                            "НЕ используй этот инструмент для очереди на шлюзе — для неё отдельный инструмент."
+                            "Email ('ivanov@center-inform.ru'), логин ('ivanov' — строго латиницей), "
+                            "ФИО ('Иванов Иван') или строго 'ALL' (если вопрос про всех пользователей)."
                         ),
                     },
                     "query_type": {
@@ -56,29 +119,13 @@ EXCHANGE_MAILBOX_TOOL = [
                             "last_logon",
                         ],
                         "description": (
-                            "Категория данных. Значения:\n"
-                            "- status_and_password — статус УЗ, email/логин/ФИО, дата смены пароля. "
-                            "Поля: fio, login, email, is_active, is_locked, password_last_set. "
-                            "Триггеры: статус, активна, заблокирована, пароль. ALL: да.\n"
-                            "- size_and_archive — размер ящика, квота, свободное место; архив: включён/размер/свободно. "
-                            "Поля: email, current_size, quota_limit, free_space, archive_enabled, archive_current_size, archive_quota_limit, archive_free_space. "
-                            "Триггеры: размер, квота, место, архив, подключён. ALL: да (без размеров архива).\n"
-                            "- permissions — FullAccess и Send-As. Поля: email, full_access, send_as. "
-                            "Триггеры: права, доступ, full access, send-as. ALL: нет.\n"
-                            "- forwarding — переадресация. Поля: email, forwarding_enabled, forward_to, keep_copy_in_mailbox. "
-                            "Триггеры: переадресация, перенаправление. ALL: да.\n"
-                            "- client_access — OWA / ActiveSync / MAPI / IMAP / POP. "
-                            "Поля: email, active_sync_enabled, owa_enabled, mapi_enabled, "
-                            "imap_enabled, pop_enabled. "
-                            "Триггеры: OWA, ActiveSync, мобильный, MAPI, IMAP, POP, веб-почта. ALL: да.\n"
-                            "- last_logon — время последнего входа (IP недоступен). "
-                            "Поля: email, last_logon_time, last_logged_on_user_account. "
-                            "Триггеры: последний вход, когда заходил. ALL: нет.\n"
-                            "\n"
-                            "Все specific-user ответы содержат поля ad_account_found (есть ли УЗ в AD), "
-                            "ad_account_active, ad_account_locked. Для общих ящиков, алиасов и контактов "
-                            "ad_account_found=false, ad_account_active=null — это нормально: ящик в Exchange "
-                            "есть, но УЗ в AD для него нет. Не сообщай пользователю об ошибке в этом случае."
+                            "Категория:\n"
+                            "• status_and_password — статус УЗ, блокировка, смена пароля (ALL: да)\n"
+                            "• size_and_archive — размер ящика, квота, свободное место, архив (ALL: да)\n"
+                            "• permissions — права FullAccess и Send-As (ALL: нет)\n"
+                            "• forwarding — настройка переадресации на ящике: включена ли и куда (ALL: да)\n"
+                            "• client_access — OWA, ActiveSync, мобильный, MAPI, IMAP, POP (ALL: да)\n"
+                            "• last_logon — время последнего входа (ALL: нет)"
                         ),
                     },
                 },
@@ -87,7 +134,6 @@ EXCHANGE_MAILBOX_TOOL = [
         },
     }
 ]
-
 
 def _attach_and_payload(
     title: str,
@@ -492,22 +538,31 @@ def get_exchange_mailbox_info(user_identifier: str, query_type: str) -> str:
             current_size = str(stat.get("TotalItemSize") or "0 B")
 
             # Архив
-            arch_enabled = bool(mb.get("ArchiveDatabase"))
+            arch_guid = str(mb.get("ArchiveGuid") or "").strip()
+            has_valid_guid = bool(arch_guid) and arch_guid not in ("None", "00000000-0000-0000-0000-000000000000")
+            arch_enabled = bool(mb.get("ArchiveDatabase")) and has_valid_guid
             arch_quota_raw = mb.get("ArchiveQuota") if arch_enabled else None
             arch_size = None
             arch_error = None
+
             if arch_enabled:
                 try:
+                    # Передаём ArchiveGuid вместо -Archive — Exchange гарантированно вернёт статистику архива
                     ast_raw = run_cmdlets([
-                        # Archive=True → run_cmdlets превратит в switch -Archive
-                        ("Get-MailboxStatistics", {"Identity": email, "Archive": True}),
+                        ("Get-MailboxStatistics", {"Identity": arch_guid}),
                         ("Select-Object", {"Property": ["TotalItemSize"]}),
                     ])
                     ast = as_list(ast_raw)[0] if ast_raw else {}
                     arch_size = str(ast.get("TotalItemSize") or "0 B")
                 except Exception as e:
-                    logger.warning("Archive statistics failed for %s: %s", email, e)
-                    arch_error = str(e)
+                    # В Exchange 2019, если архив включён, но в него ещё ни разу не попадали письма,
+                    # Get-MailboxStatistics падает с ошибкой "Mailbox ... doesn't exist" — это штатно (0 B).
+                    err_msg = str(e)
+                    if "doesn't exist" in err_msg or "не существует" in err_msg.lower():
+                        arch_size = "0 B"
+                    else:
+                        logger.warning("Archive statistics failed for %s (guid=%s): %s", email, arch_guid, e)
+                        arch_error = err_msg
 
             if not mb.get("UseDatabaseQuotaDefaults"):
                 quota_source = "mailbox"
