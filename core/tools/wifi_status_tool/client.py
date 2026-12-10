@@ -34,6 +34,7 @@ OIDS_WLAN = {
 
 OIDS_CLIENT = {
     "ip": "1.3.6.1.4.1.14179.2.1.4.1.2",         # bsnMobileStationIpAddress
+    "user": "1.3.6.1.4.1.14179.2.1.4.1.3",       # bsnMobileStationUserName (логин 802.1X / WebAuth)
     "ap_mac": "1.3.6.1.4.1.14179.2.1.4.1.4",     # bsnMobileStationAPMacAddr
     "ssid": "1.3.6.1.4.1.14179.2.1.4.1.7",       # bsnMobileStationSsid
     "status": "1.3.6.1.4.1.14179.2.1.4.1.9",     # bsnMobileStationStatus (3 = Run)
@@ -173,9 +174,11 @@ async def _fetch_wlc_snapshot(host: str, community: str, port: int = 161) -> dic
         band = PROTOCOL_TO_BAND.get(proto, "unknown")
         ssid = raw["cl_ssid"].get(cl_mac, "")
         ip = raw["cl_ip"].get(cl_mac, "")
+        user = raw["cl_user"].get(cl_mac, "").strip()
         ap_name = aps[ap_mac]["ap_name"] if ap_mac in aps else ap_mac
 
         clients.append({
+            "user": user,
             "mac": cl_mac,
             "ip": ip,
             "ssid": ssid,
@@ -194,6 +197,7 @@ async def _fetch_wlc_snapshot(host: str, community: str, port: int = 161) -> dic
 
     # return {"aps": aps, "clients": clients}
     return {"aps": aps, "clients": clients, "ssids": sorted(set(configured_ssids)), "failed_oids": failed}
+
 
 async def get_cached_wlc_snapshot(host: str, community: str, port: int = 161) -> dict[str, Any]:
     """Возвращает слепок с контроллера (с кэшем на 20 секунд)."""

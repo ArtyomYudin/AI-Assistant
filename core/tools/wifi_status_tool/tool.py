@@ -1,7 +1,7 @@
 import json
 import logging
 
-from .config import WLC_HOST, WLC_COMMUNITY
+from .config import WLC_HOST, WLC_COMMUNITY, MAX_TABLE_ROWS
 from ..context import attach_table
 from .client import query_wifi_overview
 
@@ -106,6 +106,7 @@ async def get_wifi_overview(
     if not count_only:
         rows = [
             [
+                c.get("user", "") or "—",
                 c.get("mac", ""),
                 c.get("ip", "") or "—",
                 c.get("ssid", ""),
@@ -117,9 +118,9 @@ async def get_wifi_overview(
         if rows:
             attach_table(
                 title="Подключённые Wi-Fi клиенты",
-                headers=["MAC-адрес", "IP-адрес", "Сеть (SSID)", "Диапазон", "Точка доступа"],
+                headers=["Логин", "MAC-адрес", "IP-адрес", "Сеть (SSID)", "Диапазон", "Точка доступа"],
                 rows=rows,
-                max_rows=200,
+                max_rows=MAX_TABLE_ROWS,
                 total_available=len(rows),
             )
 
@@ -194,7 +195,7 @@ async def get_wifi_overview(
             title="Точки доступа Wi-Fi",
             headers=["Точка доступа", "Локация", "IP-адрес", "Модель", "Клиентов"],
             rows=ap_rows,
-            max_rows=200,
+            max_rows=MAX_TABLE_ROWS,
             total_available=len(ap_rows),
         )
 
