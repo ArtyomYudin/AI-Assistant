@@ -31,10 +31,10 @@ _ANGLE_EMAIL_RE = re.compile(r"<([^<>]+@[^<>]+)>")
 _CYR_RE = re.compile(r"[а-яА-ЯёЁ]")
 _LAT_RE = re.compile(r"[a-zA-Z]")
 _WS_RE = re.compile(r"\s+")
-_BROKEN_EMAIL_RE = re.compile(
-    r'([a-zA-Zа-яА-ЯёЁ0-9._%+-](?:\s*[a-zA-Zа-яА-ЯёЁ0-9._%+-]){1,40}\s*@\s*[a-zA-Zа-яА-ЯёЁ0-9.-](?:\s*[a-zA-Zа-яА-ЯёЁ0-9.-]){1,40}\s*\.\s*[a-zA-Zа-яА-ЯёЁ](?:\s*[a-zA-Zа-яА-ЯёЁ]){1,5})'
-)
 
+_EMAIL_PUNCT_SPACE_RE = re.compile(
+    r"(?<=[a-zA-Zа-яА-ЯёЁ0-9_%+-])\s*([@.-])\s*(?=[a-zA-Zа-яА-ЯёЁ0-9_%+-])"
+)
 
 def transliterate_to_latin(text: str) -> str:
     out = []
@@ -101,17 +101,19 @@ def sanitize_mail_arg(
 
 
 def sanitize_output_emails(text: str) -> str:
-    """Склеивает разорванные пробелами и частично транслитерированные email в ответе LLM."""
     if not text or "@" not in text:
         return text
 
-    def _fix_match(match: re.Match) -> str:
+    # Склеиваем пробелы вокруг @, . и - только внутри email-конструкций
+    def _clean_token(match: re.Match) -> str:
         raw = match.group(0)
-        # Если в конце захватилась точка конца предложения (напр. "xcomspb . r u."), отделяем её
-        end_dot = "." if raw.endswith(".") else ""
-        compact = re.sub(r"\s+", "", raw.rstrip("."))
+        compact = _EMAIL_PUNCT_SPACE_RE.sub(r"\1", raw)
         if _CYR_RE.search(compact):
             compact = transliterate_to_latin(compact)
-        return compact + end_dot
+        return compact
 
-    return _BROKEN_EMAIL_RE.sub(_fix_match, text)
+    # Ищем куски от слова до слова, содержащие @ и возможные пробелы после . - @
+    email_chunk_re = re.compile(
+        r"[a-zA-Zа-яА-ЯёЁ0-9._%+-]+(?:\s*[@.-]\s*[a-zA-Zа-яА-ЯёЁ0-9_%+-]+)+"
+    )
+    return email_chunk_re.sub(_clean_token, text)

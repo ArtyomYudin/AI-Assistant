@@ -275,8 +275,9 @@ MAIL_AUDIT_TOOL = [
                 "НЕ для: текущей очереди (check_gateway_status), настроек/квоты/архива ящика (get_exchange_mailbox_info).\n"
                 "Правила:\n"
                 "1. Укажи хотя бы sender или recipient (если оба неизвестны — уточни у пользователя).\n"
-                "2. Email/домен — СТРОГО латиницей буква в букву («от a.pavlov@xcomspb.ru» -> sender='a.pavlov@xcomspb.ru').\n"
-                "3. ФИО — на русском для поиска в AD («от Орлова» -> sender='Орлов', «Юдину» -> recipient='Юдин')."
+                "2. Email/домен — СТРОГО латиницей буква в букву («от a.ivanov@example.com» -> sender='a.ivanov@example.com').\n"
+                "3. ФИО — кириллицей в именительном падеже, ПОЛНОСТЬЮ, как указал пользователь (НЕ отбрасывай имя или отчество!): "
+                "«от Иванова Николая» -> sender='Иванов Николай', «Сидоров А.В.» -> recipient='Сидоров А.В.', «от Петрова» -> sender='Петров'."
             ),
             "parameters": {
                 "type": "object",
@@ -285,14 +286,16 @@ MAIL_AUDIT_TOOL = [
                         "type": "string",
                         "description": (
                             "ОТПРАВИТЕЛЬ («от кого», «кто писал», «исходящие от X»). "
-                            "Email/домен — латиница ('a.pavlov@xcomspb.ru'), ФИО — кириллица ('Иванов')."
+                            "Email/домен — латиница ('a.ivanov@example.com'), "
+                            "ФИО — кириллица полностью, если указано имя ('Иванов Иван', 'Петров')."
                         ),
                     },
                     "recipient": {
                         "type": "string",
                         "description": (
                             "ПОЛУЧАТЕЛЬ («кому», «на X», «для X», «приходили ли X», «входящие»). "
-                            "Email/домен — латиница ('info@center-inform.ru'), ФИО — кириллица ('Орлов')."
+                            "Email/домен — латиница ('support@example.org'), "
+                            "ФИО — кириллица полностью, если указано имя ('Смирнов Николай', 'Кузнецов')."
                         ),
                     },
                     "period": {
@@ -300,8 +303,9 @@ MAIL_AUDIT_TOOL = [
                         "pattern": r"^(today|yesterday|7days|30days|all|[0-9]{4}-[0-9]{2}-[0-9]{2})$",
                         "default": "all",
                         "description": (
-                            "Период: 'today' (сегодня), 'yesterday' (вчера), '7days' (неделя/7 дней), "
-                            "'30days' (месяц/30 дней), 'YYYY-MM-DD' (точная дата), 'all' (по умолчанию, если период не назван)."
+                            "Временной интервал: 'today' (сегодня), 'yesterday' (вчера), '7days' (неделя/7 дней), "
+                            "'30days' (месяц/30 дней), 'YYYY-MM-DD' (точная дата), "
+                            "'all' (за весь доступный период хранения логов — до 45 дней; использовать по умолчанию, если срок не указан)."
                         ),
                     },
                     "count_only": {
@@ -332,13 +336,13 @@ MAIL_AUDIT_TOOL = [
                     },
                     "limit": {
                         "type": "integer",
-                        "default": 15,
+                        "default": 50,
                         "minimum": 5,
                         "maximum": 200,
                         "description": (
-                            "Лимит строк: "
+                            "Лимит писем для таблицы: "
                             "200 — «все/весь список/что приходило»; "
-                            "15 — по умолчанию для общих и yes/no вопросов; "
+                            "50 — по умолчанию; "
                             "N — «последние N/первые N» (не меньше 5)."
                         ),
                     },
@@ -428,7 +432,7 @@ async def check_mail_logs(
     include_rspamd: bool = False,
     count_only: bool = False,
     status_filter: str = "all",
-    limit: int = 15,
+    limit: int = 50, # Синхронизировано со схемой
     user_query: str = "",  # передан из _tool_flow, не из схемы
 ) -> str:
     """Ищет письма в логах Postfix и Rspamd на удаленном сервере.
@@ -521,11 +525,14 @@ async def check_mail_logs(
         # Для явных периодов (today/yesterday/7days/YYYY-MM-DD) лимит
         # не ставится — journalctl отдаёт всё за окно, parsed ограничен
         # самим окном.
-        if period == "all":
-            # 'all' — период не ограничен, жёсткий cap от таймаута
-            initial_max_lines = INITIAL_MAX_LINES_CAP  # 2000
-        else:
-            initial_max_lines = MAIL_INITIAL_MAX_LINES_EXPLICIT
+        # if period == "all":
+        #     # 'all' — период не ограничен, жёсткий cap от таймаута
+        #     initial_max_lines = INITIAL_MAX_LINES_CAP  # 2000
+        # else:
+        #     initial_max_lines = MAIL_INITIAL_MAX_LINES_EXPLICIT
+
+        initial_max_lines = MAIL_INITIAL_MAX_LINES_EXPLICIT
+
         initial_lines = await ssh.query(
             units=["postfix@-.service"],
             time_args=time_args,
