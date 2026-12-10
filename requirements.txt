@@ -21,3 +21,4 @@ transformers>=4.40
 asyncssh
 pypsrp
 ldap3
+pysnmp
