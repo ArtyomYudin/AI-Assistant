@@ -1,15 +1,11 @@
 import json
 import logging
-import os
-from typing import Any
 
+from .config import WLC_HOST, WLC_COMMUNITY
 from ..context import attach_table
 from .client import query_wifi_overview
 
 logger = logging.getLogger(__name__)
-
-WLC_HOST = os.getenv("CISCO_WLC_HOST", "172.21.63.10")
-WLC_COMMUNITY = os.getenv("CISCO_WLC_COMMUNITY", "CenterInform")
 
 
 WIFI_STATUS_TOOL = [
