@@ -188,7 +188,7 @@ services:
       - /dev/dri
     group_add:
       - video
-      - render
+#      - render
     shm_size: "8g"
     security_opt:
       - seccomp=unconfined
@@ -201,7 +201,7 @@ services:
       - HIP_VISIBLE_DEVICES=1
       - CUDA_VISIBLE_DEVICES=1
       - EMBEDDING_MODEL=ai-forever/FRIDA-Embeddings-V2-2B
-      - HF_HOME=/models/hf_cache
+#      - HF_HOME=/models/hf_cache
     volumes:
       - /storage/models:/models
     ports:
