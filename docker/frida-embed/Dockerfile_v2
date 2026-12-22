@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir \
     torch==2.7.1+rocm6.3 \
     torchvision==0.22.1+rocm6.3 \
     torchaudio==2.7.1+rocm6.3 \
-    --extra-index-url https://pytorch.org
+    --extra-index-url https://download.pytorch.org/whl/rocm6.3
 
 # --- Зависимости для FRIDA-Embeddings-V2-2B (Qwen3.5 + работа с картинками) ---
 RUN pip install --no-cache-dir \
