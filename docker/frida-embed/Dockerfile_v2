@@ -1,0 +1,35 @@
+FROM rocm/dev-ubuntu-22.04:6.3-complete
+
+# --- Настройки под AMD Instinct MI50 (gfx906) ---
+ENV PYTORCH_ROCM_ARCH=gfx906
+ENV HSA_OVERRIDE_GFX_VERSION=9.0.6
+ENV HF_HUB_ENABLE_HF_TRANSFER=1
+
+# --- Базовые зависимости ---
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    git wget curl python3 python3-pip python3-dev build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# --- PyTorch ROCm 6.3 ---
+RUN pip install --no-cache-dir --upgrade pip
+RUN pip install --no-cache-dir \
+    torch==2.7.1+rocm6.3 \
+    torchvision==0.22.1+rocm6.3 \
+    torchaudio==2.7.1+rocm6.3 \
+    --extra-index-url https://pytorch.org
+
+# --- Зависимости для FRIDA-Embeddings-V2-2B (Qwen3.5 + работа с картинками) ---
+RUN pip install --no-cache-dir \
+    "transformers>=5.19.0,<6" \
+    "sentence-transformers>=6.3.0" \
+    accelerate \
+    hf_transfer \
+    fastapi \
+    uvicorn \
+    pydantic
+
+WORKDIR /app
+COPY server_v2.py /app/server.py
+
+EXPOSE 8000
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]
