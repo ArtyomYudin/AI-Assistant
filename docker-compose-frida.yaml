@@ -180,7 +180,7 @@ services:
   frida-embeddings-v2:
     build:
       context: ./docker/frida-embed
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile_v2
     container_name: embeddings
     restart: unless-stopped
     devices:
