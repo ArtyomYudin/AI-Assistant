@@ -197,9 +197,9 @@ services:
       - SYS_PTRACE
     environment:
       - HSA_OVERRIDE_GFX_VERSION=9.0.6    # КРИТИЧНО ДЛЯ MI50
-      - ROCR_VISIBLE_DEVICES=1
+#      - ROCR_VISIBLE_DEVICES=1
       - HIP_VISIBLE_DEVICES=1
-      - CUDA_VISIBLE_DEVICES=1
+#      - CUDA_VISIBLE_DEVICES=1
       - EMBEDDING_MODEL=ai-forever/FRIDA-Embeddings-V2-2B
 #      - HF_HOME=/models/hf_cache
     volumes:
