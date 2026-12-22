@@ -32,7 +32,7 @@ logger.info(f"Загрузка {model_path} на {device} в {dtype}...")
 model = SentenceTransformer(
     model_path,
     device=device,
-    model_kwargs={"torch_dtype": dtype} if device == "cuda" else {},
+    model_kwargs={"dtype": dtype} if device == "cuda" else {},
 )
 model.max_seq_length = MAX_SEQ_LENGTH
 model.eval()

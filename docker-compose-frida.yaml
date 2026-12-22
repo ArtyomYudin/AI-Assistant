@@ -188,7 +188,7 @@ services:
       - /dev/dri
     group_add:
       - video
-#      - render
+      - render
     shm_size: "8g"
     security_opt:
       - seccomp=unconfined
