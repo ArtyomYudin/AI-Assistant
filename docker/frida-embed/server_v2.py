@@ -3,7 +3,7 @@ import io
 import base64
 import asyncio
 import logging
-from typing import List, Optional, Literal
+from typing import List, Optional, Literal, Union
 from contextlib import asynccontextmanager
 
 import torch
@@ -47,8 +47,9 @@ class EmbeddingInputItem(BaseModel):
 
 class EmbeddingRequest(BaseModel):
     model: str = MODEL_NAME
-    input: List[EmbeddingInputItem]
-    input_type: Literal["query", "document"] = "document"
+    # Принимаем И старый формат ["строка"], И новый [{"text": "..."}]
+    input: List[Union[str, EmbeddingInputItem]]
+    input_type: Optional[Literal["query", "document"]] = None
     dense_dim: int = Field(default=2048, description="2048, 1024 или 512 (Matryoshka)")
     return_tokens: bool = True
 
@@ -136,6 +137,36 @@ def _run_inference_batch(items: List[BatchItem]):
             it.future.get_loop().call_soon_threadsafe(it.future.set_result, res)
 
 
+def _normalize_input(raw_item: Union[str, EmbeddingInputItem], default_type: Optional[str]):
+    """
+    Приводит старый формат ["search_query: текст"] и новый формат к единому виду.
+    """
+    if isinstance(raw_item, str):
+        text = raw_item
+        detected_type = default_type or "document"
+
+        # Если старый клиент приклеил префиксы от первой FRIDA — аккуратно убираем их
+        if text.startswith("search_query:"):
+            text = text[len("search_query:"):].strip()
+            detected_type = default_type or "query"
+        elif text.startswith("search_document:"):
+            text = text[len("search_document:"):].strip()
+            detected_type = default_type or "document"
+
+        return text, detected_type
+
+    # Новый формат (объект EmbeddingInputItem)
+    detected_type = default_type or "document"
+    if raw_item.image_base64:
+        img_bytes = base64.b64decode(raw_item.image_base64)
+        return Image.open(io.BytesIO(img_bytes)).convert("RGB"), detected_type
+
+    text = raw_item.text or ""
+    if detected_type == "document" and raw_item.title:
+        return f"title: {raw_item.title} | text: {text}", detected_type
+    return text, detected_type
+
+
 async def batch_worker():
     """Фоновый воркер для сбора батчей."""
     loop = asyncio.get_running_loop()
@@ -174,19 +205,27 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="FRIDA V2 Multimodal Embeddings API", lifespan=lifespan)
 
 
-@app.post("/v1/embeddings", response_model=EmbeddingResponse)
+@app.post("/v1/embeddings")
 async def get_embeddings(request: EmbeddingRequest):
     tasks = []
+    # Проверяем, был ли запрос в старом строковом формате
+    is_legacy_format = len(request.input) > 0 and isinstance(request.input[0], str)
+
     for raw_item in request.input:
-        payload = _prepare_payload(raw_item, request.input_type)
+        payload, mode = _normalize_input(raw_item, request.input_type)
         batch_item = BatchItem(
             payload=payload,
-            input_type=request.input_type,
+            input_type=mode,
             dense_dim=request.dense_dim,
-            return_tokens=request.return_tokens,
+            return_tokens=False if is_legacy_format else request.return_tokens,
         )
         await queue.put(batch_item)
         tasks.append(batch_item.future)
 
     results = await asyncio.gather(*tasks)
+
+    # Если запрос пришел от старого клиента (строками) — отдаем старый формат {"data": [[...]]}
+    if is_legacy_format:
+        return {"data": [item.dense for item in results]}
+
     return EmbeddingResponse(data=results)
