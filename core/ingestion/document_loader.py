@@ -25,6 +25,7 @@ from typing import List, Optional
 import PyPDF2
 from langchain_core.documents import Document
 
+from core.common.text import count_embed_tokens
 from core.ingestion.document_converter import create_universal_converter
 from core.storage.image_storage import ImageStorage, create_image_storage
 
@@ -114,8 +115,11 @@ def _load_docx_via_docling(
             },
         )
         logger.info(
-            "DOCX %s → %d chars, %d изображений (storage=%s)",
-            path.name, len(markdown_with_urls), len(image_urls),
+            "DOCX %s → %d tokens (%d chars), %d изображений (storage=%s)",
+            path.name,
+            count_embed_tokens(markdown_with_urls),
+            len(markdown_with_urls),
+            len(image_urls),
             type(storage).__name__,
         )
         return doc
