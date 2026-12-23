@@ -72,7 +72,7 @@ class RAGConfig(BaseSettings):
 
     LLM_TOP_P: float = float(os.getenv("LLM_TOP_P", 0.8))
     LLM_TOP_K: int = int(os.getenv("LLM_TOP_K", 20))
-    EMBEDDING_NAME: str = "ai-forever/FRIDA"
+    EMBEDDING_NAME: str = "ai-forever/FRIDA-Embeddings-V2-2B"
     EMBEDDING_BASE_URL: str = "http://172.20.4.50:8000/v1"
 
     # ─── LLM rate-limit ──────────────────────────────────────────────
@@ -89,12 +89,12 @@ class RAGConfig(BaseSettings):
     MILVUS_URI: str = "http://172.20.4.50:19530"
     COLLECTION_NAME: str = "portal"
     # Безопасное значение по умолчанию во избежание случайной очистки прод-базы
-    RECREATE_COLLECTION: bool = os.getenv("RECREATE_COLLECTION", "False").lower() == "true"
+    RECREATE_COLLECTION: bool = os.getenv("RECREATE_COLLECTION", "True").lower() == "true"
     CHECK_DUPLICATES_IN_MILVUS: bool = True
     # Полностью удалить все коллекции Milvus и очистить состояние роутера в Redis.
     # ВНИМАНИЕ: после использования рекомендуется выставить обратно в False,
     # иначе при каждом старте коллекции будут удаляться и переиндексироваться.
-    DROP_ALL_COLLECTIONS: bool = os.getenv("DROP_ALL_COLLECTIONS", "false").lower() == "true"
+    DROP_ALL_COLLECTIONS: bool = os.getenv("DROP_ALL_COLLECTIONS", "True").lower() == "true"
     HYBRID_SEARCH_SCORE_THRESHOLD: float = float(os.getenv("HYBRID_SEARCH_SCORE_THRESHOLD", 0.3))
 
     # RAG-параметры multi-collection retrieval
@@ -102,6 +102,12 @@ class RAGConfig(BaseSettings):
     COLLECTION_THRESHOLD_RATIO: float = float(os.getenv("COLLECTION_THRESHOLD_RATIO", 0.3))
     COLLECTION_MIN_ABSOLUTE: float = float(os.getenv("COLLECTION_MIN_ABSOLUTE", 0.03))
     PER_SOURCE_CAP: int = int(os.getenv("PER_SOURCE_CAP", 2))
+    # Broad-intent queries (все/список/перечисли) + составной запрос (tool+RAG)
+    # дают cross-encoder'у частичное совпадение → заниженные скоры.
+    # Отдельный, более низкий noise floor для этой ветки.
+    BROAD_INTENT_MIN_SIGNAL: float = float(
+        os.getenv("BROAD_INTENT_MIN_SIGNAL", 0.005)
+    )
 
     # ─── Retrieval: small-to-big expansion ──────────────────────────
     # off    — не разворачивать источники (старое поведение, только per_source_cap)
@@ -126,9 +132,29 @@ class RAGConfig(BaseSettings):
             f"Допустимо: off | always | smart"
         )
 
-    # Chunking
-    CHUNK_SIZE: int = int(os.getenv("CHUNK_SIZE", 500))
-    CHUNK_OVERLAP: int = int(os.getenv("CHUNK_OVERLAP", 100))
+    # ─── Chunking (в токенах эмбеддинга) ───────────────────────────
+    # Размер чанка в токенах FRIDA-V2. ~500-600 токенов — оптимально для RAG
+    # на русскоязычных инструкциях. (Раньше было CHUNK_SIZE=500 СИМВОЛОВ ≈ 200 токенов.)
+    EMBEDDING_MAX_CHUNK_TOKENS: int = int(os.getenv("EMBEDDING_MAX_CHUNK_TOKENS", 500))
+    EMBEDDING_CHUNK_OVERLAP_TOKENS: int = int(os.getenv("EMBEDDING_CHUNK_OVERLAP_TOKENS", 80))
+    # Если документ целиком влезает в этот лимит токенов — не режем его на чанки
+    # (справочники: камеры, порты, VLAN — должны быть единым чанком).
+    WHOLE_DOC_MAX_TOKENS: int = int(os.getenv("WHOLE_DOC_MAX_TOKENS", 1500))
+    # Лимит тела для BM25 в ТОКЕНАХ (было 2500 символов в старой версии).
+    # Должен быть >= EMBEDDING_MAX_CHUNK_TOKENS и покрывать WHOLE_DOC_MAX_TOKENS,
+    # чтобы IP/модели из конца чанка попадали в BM25-индекс.
+    BM25_BODY_LIMIT: int = int(os.getenv("BM25_BODY_LIMIT", 1500))
+
+    # Путь к токенизатору эмбеддинга (для count_embed_tokens / split_by_tokens).
+    EMBEDDING_MODEL_PATH: str = os.getenv(
+        "EMBEDDING_MODEL_PATH",
+        "/models/ai-forever/FRIDA-Embeddings-V2-2B",
+    )
+
+    # Старые поля — оставить как deprecated (для совместимости),
+    # но помечены как неиспользуемые в новой логике:
+    # CHUNK_SIZE: int = 500          # deprecated: используйте EMBEDDING_MAX_CHUNK_TOKENS
+    # CHUNK_OVERLAP: int = 100       # deprecated: используйте EMBEDDING_CHUNK_OVERLAP_TOKENS
 
     # History
     USE_REDIS_HISTORY: bool = True
@@ -140,6 +166,9 @@ class RAGConfig(BaseSettings):
 
     # Indexing
     INDEX_BATCH_SIZE: int = 100
+    EMBEDDING_DENSE_DIM: int = 2048  # Matryoshka: 2048/1024/512
+    EMBEDDING_TOKEN_DIM: int = 128  # размер одного token-вектора FRIDA V2
+    EMBEDDING_MAX_TOKENS_PER_CHUNK: int = 256  # max_capacity в схеме Milvus
 
     # Reranker
     RERANKER_BASE_URL: str = "http://172.20.4.50:8002"
@@ -148,7 +177,7 @@ class RAGConfig(BaseSettings):
     MAX_CONTEXT_TOKENS: int = int(os.getenv("MAX_CONTEXT_TOKENS", 11400)) # Максимум под документы
     # MAX_SINGLE_TURN_CONTEXT: int = 3500  # потолок контекста на ход
     MAX_QUESTION_TOKENS: int = 2000  # потолок «голого» вопроса/лога
-    RESERVED_FOR_COMPLETION: int = int(os.getenv("RESERVED_FOR_COMPLETION", 1024)) # Запас на ответ LLM
+    RESERVED_FOR_COMPLETION: int = int(os.getenv("RESERVED_FOR_COMPLETION", 2048)) # Запас на ответ LLM
     RESERVED_FOR_OVERHEAD: int = int(os.getenv("RESERVED_FOR_OVERHEAD", 300))  # Системный промпт + история
 
     # Tool
@@ -167,6 +196,25 @@ class RAGConfig(BaseSettings):
     GRADIO_USER: str = "admin"
     GRADIO_PASSWORD: str = "admin"
     GRADIO_DEBUG: bool = True  # false на «почти-проде», true при активной разработке
+
+    # ─── Хранилище изображений ──────────────────────────────────────
+    # "local" — файлы в STATIC_IMAGES_DIR, раздача по STATIC_IMAGES_URL_PREFIX
+    #           (FastAPI mount /static).
+    # "s3"    — S3-совместимое хранилище (пока заглушка, см. image_storage.py).
+    IMAGE_STORAGE_BACKEND: str = os.getenv("IMAGE_STORAGE_BACKEND", "local").lower()
+
+    # Local backend
+    STATIC_IMAGES_DIR: str = os.getenv("STATIC_IMAGES_DIR", "static/images")
+    STATIC_IMAGES_URL_PREFIX: str = os.getenv("STATIC_IMAGES_URL_PREFIX", "/static/images")
+
+    # S3 backend (не используются при backend=local; на будущее)
+    S3_IMAGES_BUCKET: str = os.getenv("S3_IMAGES_BUCKET", "")
+    S3_IMAGES_ENDPOINT: str = os.getenv("S3_IMAGES_ENDPOINT", "")
+    S3_IMAGES_ACCESS_KEY: str = os.getenv("S3_IMAGES_ACCESS_KEY", "")
+    S3_IMAGES_SECRET_KEY: str = os.getenv("S3_IMAGES_SECRET_KEY", "")
+    S3_IMAGES_URL_PREFIX: str = os.getenv("S3_IMAGES_URL_PREFIX", "")
+
+    STATIC_IMAGES_BASE_URL: str = os.getenv("STATIC_IMAGES_BASE_URL", "")
 
     # PROMPTS
     QA_PROMPT_RAG_SYSTEM: str = (
@@ -246,6 +294,13 @@ class RAGConfig(BaseSettings):
         "Сомнение «контекст или память» → всегда контекст.\n\n"
 
         "ПРАВИЛА:\n"
+        "• Если в [Контексте] есть markdown-картинки вида ![Image](url), "
+        "сохрани их в ответе В ТЕХ ЖЕ МЕСТАХ, где они были в [Контексте]. "
+        "Не удаляй, не перефразируй URL, не заменяй на «см. скриншот». "
+        "Это часть структуры инструкции — картинка должна стоять после того "
+        "же шага/пункта, что и в источнике.\n"
+        "• Если [Контекст] содержит нумерованный список шагов (1., 2., 3., ...) — "
+        "сохраняй нумерацию и порядок. Не превращай шаги в связный текст.\n"
         "• Конкретные значения (IP, hostname, email, логин, ФИО, модель, VLAN, серийник, версия, дата, число, статус): "
         "ТОЛЬКО из [Контекста] или ToolMessage. Email, логины, IP и hostname копируй слитно и строго на латинице "
         "без русских букв и пробелов (например: ivanov@example.com). "
@@ -289,25 +344,69 @@ class RAGConfig(BaseSettings):
     #
     #     "Аргументы и query_type выбирай по триггерам в описании инструмента."
     # )
+    # QA_PROMPT_TOOL_CHECK_SYSTEM: str = (
+    #     "Ты — роутер ИТ-поддержки. Выбираешь инструмент и аргументы для текущего вопроса.\n\n"
+    #
+    #     "ВЫБОР ИНСТРУМЕНТА:\n"
+    #     "• История писем (приходило/отправлял/статус доставки/почему не дошло) → check_mail_logs.\n"
+    #     "• Настройки/квота/архив/права/переадресация ящика или статус УЗ/пароля в AD → get_exchange_mailbox_info.\n"
+    #     "• Текущая очередь/службы/mynetworks шлюза прямо сейчас → check_gateway_status.\n"
+    #     "• Общие вопросы (регламенты, теория, инструкции) → НЕ вызывай инструмент, оставь content ПУСТЫМ (ответит RAG).\n\n"
+    #
+    #     "ПРАВИЛА АРГУМЕНТОВ (КРИТИЧНО):\n"
+    #     "• Email, логин, домен, IP, hostname — копируй БУКВА В БУКВУ на латинице. "
+    #     "НИКОГДА не транслитерируй в кириллицу ('a.pavlov@xcomspb.ru', НЕ 'a.павлов@xcomspb.ru').\n"
+    #     "• ФИО — на русском языке для поиска в AD.\n\n"
+    #
+    #     "КОНТЕКСТ И FOLLOW-UP:\n"
+    #     "• Вызывай инструмент ТОЛЬКО для субъекта(ов) из ТЕКУЩЕГО вопроса. Не дублируй прошлые вызовы.\n"
+    #     "• Местоимение («его», «этой») → возьми субъект из предыдущего вопроса.\n"
+    #     "• Несколько субъектов в одном вопросе → несколько вызовов.\n"
+    #     "• Не отвечай на вопрос в content. Пиши в content только если нужно уточнить неоднозначный субъект."
+    # )
+
     QA_PROMPT_TOOL_CHECK_SYSTEM: str = (
-        "Ты — роутер ИТ-поддержки. Выбираешь инструмент и аргументы для текущего вопроса.\n\n"
+        "Ты — маршрутизатор ИТ-поддержки. Твоя задача — по описаниям инструментов "
+        "(блок tools) определить, какой инструмент покрывает предметную область "
+        "вопроса. Ответ формирует RAG-система ниже по пайплайну — твоя роль "
+        "заканчивается на маршрутизации.\n\n"
 
         "ВЫБОР ИНСТРУМЕНТА:\n"
-        "• История писем (приходило/отправлял/статус доставки/почему не дошло) → check_mail_logs.\n"
-        "• Настройки/квота/архив/права/переадресация ящика или статус УЗ/пароля в AD → get_exchange_mailbox_info.\n"
-        "• Текущая очередь/службы/mynetworks шлюза прямо сейчас → check_gateway_status.\n"
-        "• Общие вопросы (регламенты, теория, инструкции) → НЕ вызывай инструмент, оставь content ПУСТЫМ (ответит RAG).\n\n"
+        "• Сравни предметную область вопроса с «ОБЛАСТЬ» в описании каждого инструмента.\n"
+        "• Область совпала с одним — вызывай его с дефолтными аргументами из описания.\n"
+        "• Область совпала с несколькими — вызывай все подходящие (несколько tool_calls).\n"
+        "• Ни одна не совпала — оставь пустой ответ (без текста). "
+        "RAG-система ниже ответит сама.\n\n"
 
-        "ПРАВИЛА АРГУМЕНТОВ (КРИТИЧНО):\n"
-        "• Email, логин, домен, IP, hostname — копируй БУКВА В БУКВУ на латинице. "
-        "НИКОГДА не транслитерируй в кириллицу ('a.pavlov@xcomspb.ru', НЕ 'a.павлов@xcomspb.ru').\n"
-        "• ФИО — на русском языке для поиска в AD.\n\n"
+        "СМЕШАННЫЙ ВОПРОС:\n"
+        "Вопрос может состоять из нескольких частей: одна покрывается инструментом, "
+        "другая — RAG-домен (инфраструктура, оборудование, регламенты). "
+        "Вызывай инструмент для той части, чья область совпала с описанием. "
+        "Остальные части RAG-система обработает автоматически — это штатный режим.\n\n"
 
-        "КОНТЕКСТ И FOLLOW-UP:\n"
-        "• Вызывай инструмент ТОЛЬКО для субъекта(ов) из ТЕКУЩЕГО вопроса. Не дублируй прошлые вызовы.\n"
-        "• Местоимение («его», «этой») → возьми субъект из предыдущего вопроса.\n"
-        "• Несколько субъектов в одном вопросе → несколько вызовов.\n"
-        "• Не отвечай на вопрос в content. Пиши в content только если нужно уточнить неоднозначный субъект."
+        "УТОЧНЕНИЕ (content с '?'):\n"
+        "Уточнение имеет смысл в двух случаях:\n"
+        "• Субъект неоднозначен: местоимение без контекста («он», «эта почта», «тот ящик»).\n"
+        "• Один термин из вопроса покрывается несколькими инструментами с разными "
+        "областями — без ответа пользователя выбор невозможен.\n\n"
+        "При сомнении между «уточнить» и «вызвать инструмент» — вызывай инструмент "
+        "с дефолтными аргументами из описания.\n\n"
+
+        "ФОРМАТ УТОЧНЕНИЯ:\n"
+        "• 1–2 простых предложения, обращение к пользователю.\n"
+        "• Заканчивается на '?'.\n"
+        "• Без технического жаргона (metric, period, имена служб).\n\n"
+
+        "АРГУМЕНТЫ:\n"
+        "• Email, логин, IP, hostname, SSID, AP — буква в букву, латиницей.\n"
+        "• ФИО — на русском.\n"
+        "• Аргумент отсутствует в вопросе — дефолт из описания инструмента.\n\n"
+
+        "FOLLOW-UP:\n"
+        "• Инструмент — только для субъектов из текущего вопроса.\n"
+        "• Местоимение — субъект из прошлого вопроса.\n"
+        "• Несколько субъектов — несколько tool_calls.\n"
+        "• Повторный вопрос про того же субъекта — новый tool_call."
     )
 
     # ── ВАЛИДАЦИЯ ────────────────────────────────────────────────

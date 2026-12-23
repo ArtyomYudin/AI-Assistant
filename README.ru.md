@@ -2,30 +2,37 @@
 
 [English](README.md) · **Русский**
 
-Корпоративная RAG-система для поиска по базе знаний отдела ИТО: камеры видеонаблюдения, серверы, VLAN, СКУД, телефония, регламенты и инструкции. Работает на AMD MI50 (gfx906/ROCm), поддерживает гибридный поиск (dense + BM25), кросс-энкодерный реранкер, tool-calling и стриминг ответов через SSE.
+Корпоративная RAG-система для поиска по базе знаний отдела ИТО: камеры видеонаблюдения, серверы, VLAN, СКУД, телефония, регламенты и инструкции. Работает на AMD MI50 (gfx906/ROCm), поддерживает **тройной гибридный поиск** (dense + BM25 + MaxSim), опциональный кросс-энкодерный реранкер, tool-calling и стриминг ответов через SSE.
 
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-green.svg)](https://fastapi.tiangolo.com/)
 [![Milvus](https://img.shields.io/badge/Milvus-2.6.24-orange.svg)](https://milvus.io/)
 [![ROCm](https://img.shields.io/badge/ROCm-6.3-red.svg)](https://rocm.docs.amd.com/)
-[![vLLM](https://img.shields.io/badge/vLLM-0.32.0-blueviolet.svg)](https://github.com/vllm-project/vllm)
+[![llama.cpp](https://img.shields.io/badge/llama.cpp-hipBLAS-blueviolet.svg)](https://github.com/ggerganov/llama.cpp)
 
 ---
 
 ## ✨ Особенности
 
-- **Tool-calling работает на gfx906** — после перехода на образ `unverbraucht/vllm-gfx906:0.32.0-rocm-7.14` с парсером `hermes` tool-flow работает end-to-end. Fallback-JSON-парсер больше не нужен.
-- **Multi-collection routing** — вопрос автоматически маршрутизируется в одну или несколько коллекций Milvus (`cameras`, `acti_nvr`, `it_runbooks`, …) по косинусной близости центроидов.
-- **Per-collection threshold** — относительный порог (`max_score × 0.3`) в каждой коллекции, чтобы вторичные источники не проигрывали лидеру на составных вопросах.
-- **Fallback на все коллекции** — если в выбранных нашлось меньше `N` документов, автоматически доискивает в остальных.
-- **Гибридный поиск** — HNSW (dense, COSINE) + `SPARSE_INVERTED_INDEX` (BM25), нативный Milvus `FunctionType.BM25`.
-- **Small-to-big expansion** — для broad-intent запросов («все камеры», «полный список») в контекст подтягивается весь документ-источник с учётом `chunk_index`. Smart-режим определяет broad intent и снижает порог.
-- **Follow-up detection** — короткие уточняющие вопросы («какие?», «ещё», «покажи») остаются на предыдущей коллекции.
-- **Cross-encoder reranker** — `BAAI/bge-reranker-v2-m3` через `sentence-transformers`, ~140 мс на 30 пар на MI50.
-- **Token-aware контекст** — обрезка истории по токенам, резюме пропущенных сообщений, детерминированный порядок документов по score, source-aware fallback.
-- **Streaming через SSE** — `/ask/sse` отдаёт токены по мере генерации.
-- **Redis-кэш** — история диалогов (TTL 7 дней) + эмбеддинги запросов (TTL 24 часа) + состояние роутера.
-- **Двухуровневый rate-limit LLM** — concurrent-лимит на стримы (`LLM_MAX_CONCURRENT`) с очередью, плюс sliding-window per-user (`LLM_MAX_PER_USER_PER_MIN`).
+- **FRIDA-Embeddings-V2-2B** — мультимодальные эмбеддинги: dense (2048, Matryoshka 2048/1024/512) + per-token мультивекторы (128-dim). Поддерживают и текст, и изображения.
+- **Тройной гибридный поиск** — dense (HNSW, COSINE) + BM25 (`SPARSE_INVERTED_INDEX`, нативный `FunctionType.BM25`) + **MaxSim / ColBERT-style late interaction** по `token_vectors[emb]`. Опциональный реранкер (`bge-reranker-v2-m3`) как финальная стадия; при отсутствии — `RRFRanker(k=60)`.
+- **Чанкинг по токенам** — размер чанка в **токенах FRIDA** (через токенизатор модели), не в символах. Fallback на `tiktoken` с калибровкой под русский, если токенизатор недоступен.
+- **Сохранение целых документов** — документы до `WHOLE_DOC_MAX_TOKENS=1500` токенов остаются одним чанком (списки камер, реестр портов, VLAN). Большие режутся по Markdown-заголовкам, затем рекурсивно по токенам (`separators` ставит `"\n```"` первым — защита блоков кода).
+- **DOCX → Markdown через Docling** — извлекает текст, таблицы и **скриншоты**. Картинки сохраняются в storage и вставляются обратно в Markdown как `![Image](url)`. LLM инструктирована сохранять их **inline** в ответе на тех же позициях.
+- **Абстракция хранилища изображений** — интерфейс `ImageStorage`: `LocalImageStorage` (файлы в `static/images/`, раздаются FastAPI) + заглушка `S3ImageStorage`. Переключение через `IMAGE_STORAGE_BACKEND=local|s3`.
+- **LLM через llama.cpp** — OpenAI-совместимый `/v1` endpoint от `llama-server` (hipBLAS на ROCm). Модель: **T-lite-it-2.1-GGUF**.
+- **Универсальный tool-check** — маршрутизация по *совпадению домена* с описаниями инструментов. Поддерживает несколько `tool_calls` в одном ответе, смешанные вопросы (tool + RAG) и уточняющие вопросы при неоднозначном домене.
+- **Tool-calling** — `check_mail_logs`, `check_gateway_status`, `get_exchange_mailbox_info`, `get_wifi_overview`. В описании каждого инструмента — `ОБЛАСТЬ` (домен) и `КОГДА ВЫЗЫВАТЬ` (триггеры); перечисления доменов в системном промпте нет.
+- **Multi-collection routing** — эмбеддинг запроса → косинус к центроидам коллекций → `pick_collections(top_k=2, min_margin=0.1)`.
+- **Per-collection threshold** — относительный порог `max_score × 0.3` внутри коллекции, чтобы вторичные источники не проигрывали лидеру на составных вопросах.
+- **Broad-intent** — запросы «все камеры», «полный список», «перечисли» получают пониженный noise floor (`BROAD_INTENT_MIN_SIGNAL=0.005`) и подтягивают весь документ-источник по `chunk_index`.
+- **Follow-up detection** — короткие уточняющие вопросы остаются на предыдущей коллекции.
+- **Сборка контекста в tool-flow** — RAG-контекст добавляется **после** `ToolMessage` с явной инструкцией ответить на *все* части вопроса; `content` роутера отбрасывается (остаются только `tool_calls`).
+- **Token-aware контекст** — обрезка истории, резюме пропущенных сообщений, детерминированный порядок по score, `source`-aware fallback. `MAX_CONTEXT_TOKENS=11400`, `RESERVED_FOR_COMPLETION=2048`.
+- **Три режима** — `rag` (строго по [Контексту]), `hybrid` (`[Контекст] > ToolMessage > память`), `llm_only` (общие знания, без внутренних данных).
+- **Streaming через SSE** — `/ask/sse` отдаёт токены по мере генерации; `/ask/stream` для NDJSON.
+- **Redis-кэш** — история диалогов (TTL 1–7 дней) + эмбеддинги запросов (TTL 24 ч) + состояние роутера.
+- **Двухуровневый rate-limit LLM** — concurrent-лимит с очередью + sliding-window per-user.
 - **AMD ROCm / gfx906** — протестировано на MI50/MI60 (16–32 ГБ).
 
 ---
@@ -41,48 +48,52 @@
                     ▼                           ▼                            ▼
            ┌──────────────────┐        ┌──────────────────┐        ┌──────────────────┐
            │CollectionManager │        │  MilvusManager   │        │ LocalEmbeddings  │
-           │  (routing +      │        │  (hybrid_search  │        │  (FRIDA via      │
-           │   expansion +    │        │   + reranker)    │        │   HTTP :8000)    │
-           │   fallback)      │        └──────────────────┘        └──────────────────┘
+           │  routing +       │        │  тройной         │        │  FRIDA-V2 via    │
+           │  expansion +     │        │  гибрид +        │        │  HTTP :8000      │
+           │  fallback        │        │  опц. reranker   │        │  (dense + tokens)│
+           └──────────────────┘        └──────────────────┘        └──────────────────┘
+                    │                           │                           │
+                    ▼                           ▼                           ▼
+           ┌──────────────────┐        ┌──────────────────┐     ┌──────────────────┐
+           │      Redis       │        │ Milvus 2.6.24    │     │ FRIDA-V2-2B      │
+           │  router state    │        │ HNSW + BM25 +    │     │ (мультимодальная,│
+           │  history         │        │ MAX_SIM_COSINE   │     │  T5-based)       │
+           │  embedding cache │        └──────────────────┘     └──────────────────┘
            └──────────────────┘                │
-                    │                          │
-                    ▼                          ▼
-           ┌──────────────────┐        ┌──────────────────┐
-           │      Redis       │        │  Milvus 2.6.24   │
-           │  (router state,  │        │  (HNSW + BM25,   │
-           │   history,       │        │   N коллекций)   │
-           │   emb cache)     │        └──────────────────┘
-           └──────────────────┘                │
-                                               ▼
-                                     ┌──────────────────┐
-                                     │ bge-reranker-v2- │
-                                     │ m3 @ :8002       │
-                                     │ (sentence-trans- │
-                                     │  formers, GPU1)  │
-                                     └──────────────────┘
+                                                ▼
+                                      ┌──────────────────┐
+                                      │ bge-reranker-v2- │
+                                      │ m3 @ :8002       │
+                                      │ (опционально)    │
+                                      └──────────────────┘
 
-                                     ┌──────────────────┐
-                                     │ vLLM T-lite-     │
-                                     │ it-2.1-AWQ       │
-                                     │ @ :8001          │
-                                     │ + tool-calling   │
-                                     └──────────────────┘
+                                      ┌──────────────────┐
+                                      │ llama.cpp        │
+                                      │ llama-server     │
+                                      │ T-lite-it-2.1-   │
+                                      │ GGUF @ :8001     │
+                                      │ + tool-calling   │
+                                      └──────────────────┘
 ```
 
 ### Поток обработки запроса
 
-1. **Polite check** — «привет», «спасибо» и т.п. отсекаются без LLM.
-2. **Параллельно**: `retriever` + загрузка истории из Redis + tool-check routing.
-3. **Tool-check** — модель решает, нужен ли инструмент (`get_weather`, …). Если да — инструменты выполняются параллельно, финальный ответ генерируется с результатом как `ToolMessage`. Если нет — идёт ветка ниже.
-4. **Router**: эмбеддинг запроса → косинус к центроидам коллекций → `pick_collections(top_k=2, min_margin=0.1)`.
-5. **Parallel hybrid_search** в выбранных коллекциях (dense + BM25 + reranker).
+1. **Polite check** — «привет», «спасибо» → мгновенный ответ без LLM.
+2. **Параллельно**: `retriever` + история из Redis.
+3. **Tool-check** — роутер решает, нужен ли инструмент. Исходы:
+   - **A.** `tool_calls` → `_tool_flow`: инструменты выполняются, RAG-контекст добавляется **после** `ToolMessage`.
+   - **B.** `content` оканчивается на `?` и `< 300` символов → уточнение показывается пользователю, retrieval отменяется, RAG не запускается.
+   - **C.** Пустой или не-уточняющий `content` → `_rag_flow` (без «черновика» от роутера).
+4. **Router**: dense-эмбеддинг запроса → косинус к центроидам → `pick_collections(top_k=2, min_margin=0.1)`.
+5. **Parallel triple hybrid search** в выбранных коллекциях: dense + BM25 + MaxSim (если `query_tokens` доступны). Опциональный внешний реранкер.
 6. **Per-collection threshold**: `max(local_max × 0.3, 0.03)` в каждой коллекции.
 7. **Merge + dedup по hash + per-source cap = 2**.
-8. **Small-to-big expansion** — для broad intent или высокого top-score подтягивает все чанки источника из коллекции.
+8. **Small-to-big expansion** — для broad intent или высокого top-score подтягивает все чанки источника (`chunk_index`-порядок).
 9. **Fallback**: если `docs < max(2, N_collections)` — доискивает в остальных коллекциях.
-10. **Build context**: обрезка истории по `MAX_HISTORY_TOKENS`, группировка по `source`, сортировка по score, обрезка по `MAX_CONTEXT_TOKENS`.
-11. **LLM streaming** через `ChatOpenAI.astream(messages)`.
-12. **Save history** в Redis.
+10. **Сборка контекста** — `[Контекст]` из документов, inline-картинки сохраняются (`![Image](url)`).
+11. **LLM streaming** через `ChatOpenAI.astream(messages)` → llama.cpp `/v1/chat/completions`.
+12. **Attachments** — если LLM выбросила URL картинок из ответа, `attachments`-событие отдаётся как fallback (с фильтром `url in full`).
+13. **Save history** в Redis.
 
 ---
 
@@ -90,14 +101,16 @@
 
 | Компонент | Технология | Роль |
 |---|---|---|
-| **LLM** | [T-lite-it-2.1-AWQ-4bit](https://huggingface.co/t-tech/T-lite-it-2.1) via vLLM `unverbraucht/vllm-gfx906:0.32.0-rocm-7.14` | Генерация ответов + tool-calling (`hermes` parser) |
-| **Embeddings** | [FRIDA](https://huggingface.co/ai-forever/FRIDA) (`T5EncoderModel`) | Векторизация документов и запросов |
-| **Reranker** | [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) via `sentence-transformers` | Cross-encoder re-ranking |
-| **Vector DB** | Milvus 2.6.24 | HNSW (dense) + BM25 (sparse) |
+| **LLM** | [T-lite-it-2.1-GGUF](https://huggingface.co/t-tech/T-lite-it-2.1) через `llama-server` (llama.cpp + hipBLAS) | Генерация ответов + tool-calling |
+| **Embeddings** | [FRIDA-Embeddings-V2-2B](https://huggingface.co/ai-forever) | Dense (2048, Matryoshka) + per-token мультивекторы (128) + мультимодальность (текст + изображения) |
+| **Reranker** | [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) через `sentence-transformers` (опционально) | Cross-encoder re-ranking; выключается при пустом `RERANKER_BASE_URL` |
+| **Vector DB** | Milvus 2.6.24 | HNSW (dense) + BM25 (sparse) + `ARRAY<STRUCT>` (MaxSim) |
 | **Cache / History** | Redis 7 | Router state, chat history, embedding cache |
 | **API** | FastAPI + `sse-starlette` | `/ask/sse`, `/ask/stream`, `/health`, `/index` |
-| **UI** | Gradio | Чат-интерфейс |
-| **PDF parsing** | [Docling](https://github.com/DS4SD/docling) | Структурированное извлечение + таблицы |
+| **UI** | Gradio | Чат-интерфейс с inline-рендером картинок |
+| **DOCX-парсинг** | [Docling](https://github.com/DS4SD/docling) | Текст + таблицы + извлечение изображений (сохраняются отдельными PNG) |
+| **PDF-парсинг** | `PyPDF2` (только текст) | Legacy-путь; см. *Известные ограничения* |
+| **Хранилище изображений** | Локальная ФС (`static/images/`) | Раздаётся FastAPI; абстракция под будущий S3 |
 | **GPU** | AMD Instinct MI50 (gfx906) | 2× карты: LLM на GPU0, embed/rerank на GPU1 |
 | **Оркестрация** | Docker Compose | 8 контейнеров |
 | **CI/CD** | GitHub Actions → Harbor | Сборка образов по тегам |
@@ -110,7 +123,7 @@
 
 - Docker 24+ и Docker Compose v2
 - AMD GPU с ROCm 6.3+ (для GPU-ускорения LLM / embeddings / reranker)
-- ≥ 64 ГБ RAM, ≥ 60 ГБ диска под модели (LLM ≈ 4.5 ГБ AWQ + FRIDA + reranker + образы)
+- ≥ 64 ГБ RAM, ≥ 60 ГБ диска под модели
 - Milvus-зависимости: `etcd`, `minio`
 
 ### 1. Клонирование
@@ -124,13 +137,13 @@ cd ai-assistant
 
 ```bash
 mkdir -p /storage/models
-# LLM (~4.5 ГБ в AWQ-4bit)
-huggingface-cli download t-tech/T-lite-it-2.1-AWQ-4bits \
-  --local-dir /storage/models/pimenovdv/T-lite-it-2.1-AWQ-4bits
-# Embeddings
-huggingface-cli download ai-forever/FRIDA \
-  --local-dir /storage/models/FRIDA
-# Reranker
+# LLM (~5 ГБ в Q4_K_M GGUF)
+huggingface-cli download t-tech/T-lite-it-2.1-GGUF \
+  --local-dir /storage/models/t-tech/T-lite-it-2.1-GGUF
+# Embeddings (FRIDA V2 — мультимодальная, ~5 ГБ)
+huggingface-cli download ai-forever/FRIDA-Embeddings-V2-2B \
+  --local-dir /storage/models/ai-forever/FRIDA-Embeddings-V2-2B
+# Reranker (опционально)
 huggingface-cli download BAAI/bge-reranker-v2-m3 \
   --local-dir /storage/models/bge-reranker-v2-m3
 ```
@@ -145,27 +158,35 @@ REDIS_PORT=6379
 # Milvus
 MILVUS_URI=http://YOUR_HOST_IP:19530
 
-# LLM
-LLM_NAME=T-lite-it-2.1-AWQ
-LLM_MODEL_PATH=/models/pimenovdv/T-lite-it-2.1-AWQ-4bits
+# LLM (llama.cpp)
+LLM_NAME=T-lite-it-2.1
+LLM_MODEL_PATH=/models/t-tech/T-lite-it-2.1-GGUF
+LLM_MODEL_TOKENIZER_PATH=/models/t-tech/T-lite-it-2.1-tokenizer
 LLM_BASE_URL=http://YOUR_HOST_IP:8001/v1
 
-# Embeddings
-EMBEDDING_NAME=ai-forever/FRIDA
+# Embeddings (FRIDA V2)
+EMBEDDING_NAME=ai-forever/FRIDA-Embeddings-V2-2B
 EMBEDDING_BASE_URL=http://YOUR_HOST_IP:8000/v1
+EMBEDDING_MODEL_PATH=/models/ai-forever/FRIDA-Embeddings-V2-2B
 
-# Reranker
+# Reranker (опционально — оставьте пустым для RRFRanker)
 RERANKER_BASE_URL=http://YOUR_HOST_IP:8002
 
-# JWT (для /merge-session, /index)
-JWT_SECRET=change_me
-JWT_ALGO=HS256
+# Хранилище изображений (local по умолчанию)
+IMAGE_STORAGE_BACKEND=local
+STATIC_IMAGES_DIR=static/images
+STATIC_IMAGES_URL_PREFIX=/static/images
+# STATIC_IMAGES_BASE_URL=http://YOUR_HOST_IP:8008   # для Gradio на другом порту
 
 # Режим: rag | hybrid | llm_only
 MODE=hybrid
+
+# JWT
+JWT_SECRET=change_me
+JWT_ALGO=HS256
 ```
 
-> Значения `*_BASE_URL` сейчас живут в `config/rag_config.py` и **не** читаются из env. Пропишите IP вашего хоста там или переопределите поля в подклассе. Переедет в env в следующей итерации.
+> URL'ы embeddings/LLM/reranker берутся из `RAGConfig` (часть из env, часть захардкожена в `rag_config.py` — см. *Известные ограничения*).
 
 ### 4. Запуск
 
@@ -174,26 +195,25 @@ docker compose -f docker-compose-frida.yaml up -d
 docker compose -f docker-compose-frida.yaml logs -f rag-api
 ```
 
-Сервисы после запуска:
+Сервисы:
 
 | Сервис | URL |
 |---|---|
 | RAG API | http://localhost:8008/docs |
 | Gradio UI | http://localhost:7860 |
-| Embeddings (FRIDA) | http://localhost:8000 |
+| Embeddings (FRIDA V2) | http://localhost:8000 |
 | Reranker | http://localhost:8002 |
-| LLM (vLLM) | http://localhost:8001 |
+| LLM (llama.cpp) | http://localhost:8001 |
 | Milvus | http://localhost:19530 |
 
 ### 5. Индексация документов
 
 ```bash
-# Проиндексировать каждую подпапку DATA_DIR как отдельную коллекцию
 curl -X POST http://localhost:8008/index \
   -H "Authorization: Bearer <jwt>"
 ```
 
-Документы кладутся в `scraped_data/<collection_name>/`:
+Документы в `scraped_data/<collection_name>/`:
 
 ```
 scraped_data/
@@ -203,8 +223,11 @@ scraped_data/
 │   └── nvr-servers.md
 └── it_runbooks_and_reglaments/
     ├── vlan-registry.md
+    ├── outlook-setup.docx      ← DOCX со скриншотами поддерживается
     └── policy.md
 ```
+
+**Поддерживаемые форматы**: `.md`, `.txt`, `.pdf` (только текст), `.docx` (Docling: текст + таблицы + встроенные изображения).
 
 ### 6. Проверка
 
@@ -222,18 +245,10 @@ curl -N "http://localhost:8008/ask/sse?question=какие+камеры+на+2+�
 ```json
 {
   "status": "ok",
-  "checks": {
-    "milvus": "ok",
-    "redis": "ok",
-    "embeddings": "ok",
-    "llm": "ok"
-  },
+  "checks": {"milvus": "ok", "redis": "ok", "embeddings": "ok", "llm": "ok"},
   "llm_limiter": {
-    "max_concurrent": 2,
-    "active": 0,
-    "available_slots": 2,
-    "max_queue_wait_s": 30,
-    "max_per_user_per_min": 10
+    "max_concurrent": 2, "active": 0, "available_slots": 2,
+    "max_queue_wait_s": 30, "max_per_user_per_min": 10
   }
 }
 ```
@@ -242,46 +257,25 @@ curl -N "http://localhost:8008/ask/sse?question=какие+камеры+на+2+�
 
 Индексирует все подпапки `DATA_DIR` как отдельные коллекции Milvus.
 
-```json
-{"status": "indexed", "triggered_by": "user-sub"}
-```
-
 ### `GET /ask/sse`
 
-SSE-стриминг. Требует JWT. `session_id = user_id` (история привязана к пользователю).
+SSE-стриминг. Требует JWT. `session_id = user_id`.
 
-```bash
-curl -N "http://localhost:8008/ask/sse?question=какой+сервер+видеонаблюдения" \
-  -H "Authorization: Bearer <jwt>"
-```
-
-События:
-
-```
-event: token
-data: {"type": "status", "text": "🔍 Ищу информацию...\n"}
-
-event: token
-data: {"type": "response", "text": "Сервер ACTi NVR 3.0, IP 172.30.4.135."}
-
-event: done
-data: 
-```
-
-Типы `type`: `status` | `response` | `info` | `error`.
+| `type` | Payload | Когда |
+|---|---|---|
+| `status` | `text` | «🔍 Ищу информацию...», «🛠️ Выполняю внешний запрос...» |
+| `response` | `text` | Кусок ответа LLM |
+| `attachments` | `items: [{url, title, source}]` | Fallback для картинок, которые LLM выбросила из ответа |
+| `info` | `text` | «Информация не найдена» (rag mode) |
+| `error` | `text` | Ошибка генерации |
 
 ### `POST /ask/stream`
 
-NDJSON-стриминг для клиентов без поддержки SSE. Требует JWT.
+NDJSON-стриминг для клиентов без SSE.
 
 ### `POST /merge-session`
 
 Переносит историю чата из анонимной сессии в пользовательскую после логина.
-
-```bash
-curl -X POST "http://localhost:8008/merge-session?old_session_id=anon_abc" \
-  -H "Authorization: Bearer <jwt>"
-```
 
 ---
 
@@ -289,42 +283,81 @@ curl -X POST "http://localhost:8008/merge-session?old_session_id=anon_abc" \
 
 Все параметры в `config/rag_config.py`, переопределяются через `.env` (где помечены).
 
+### Retrieval / routing
+
 | Параметр | По умолчанию | Описание |
 |---|---|---|
-| `ROUTER_MIN_MARGIN` | `0.1` | Мин. разница между top-1 и top-2 коллекцией для выбора второй |
-| `COLLECTION_THRESHOLD_RATIO` | `0.3` | Относительный порог внутри коллекции: `max_score × ratio` |
-| `COLLECTION_MIN_ABSOLUTE` | `0.03` | Абсолютный пол, чтобы отсеять «шумные» коллекции |
-| `PER_SOURCE_CAP` | `2` | Не более N чанков с одного файла в итоговом контексте |
-| `K` | `7` | Сколько документов после реранкера уходит в LLM |
-| `FETCH_K` | `20` | Сколько кандидатов берёт Milvus до reranker |
-| `CHUNK_SIZE` | `500` | Размер чанка (символы) |
-| `CHUNK_OVERLAP` | `100` | Перекрытие чанков |
-| `MAX_CONTEXT_TOKENS` | `5120` | Бюджет на контекст LLM |
-| `MAX_HISTORY_TOKENS` | `1024` | Бюджет на историю для RAG-ветки |
-| `MAX_TOOL_HISTORY_TOKENS` | `2048` | Бюджет на историю для tool-check |
-| `LLM_MAX_CONCURRENT` | `2` | Макс. одновременных стримов LLM |
-| `LLM_MAX_QUEUE_WAIT` | `30` | Макс. сек в очереди за свободным слотом |
-| `LLM_MAX_PER_USER_PER_MIN` | `10` | Per-user sliding window (0 = выкл.) |
-| `EXPANSION_MODE` | `smart` | `off` / `always` / `smart` (учитывает broad intent) |
+| `ROUTER_MIN_MARGIN` | `0.1` | Мин. разница между top-1 и top-2 коллекцией |
+| `COLLECTION_THRESHOLD_RATIO` | `0.3` | Относительный порог внутри коллекции |
+| `COLLECTION_MIN_ABSOLUTE` | `0.03` | Абсолютный пол для отсеивания шумных коллекций |
+| `BROAD_INTENT_MIN_SIGNAL` | `0.005` | Noise floor для broad-intent запросов |
+| `PER_SOURCE_CAP` | `2` | Не более N чанков с одного файла |
+| `K` | `6` | Документов после реранкера |
+| `FETCH_K` | `20` | Кандидатов до реранкера |
+| `EXPANSION_MODE` | `smart` | `off` / `always` / `smart` |
 | `EXPANSION_THRESHOLD` | `0.6` | Порог top-score для разворота источника |
 | `MAX_EXPANDED_SOURCES` | `2` | Макс. число источников для разворота |
-| `MAX_CHUNKS_PER_SOURCE` | `20` | Safety-cap при вытягивании источника |
-| `EXPANSION_SKIP_MAX_MATCHED` | `1` | Не разворачивать, если matched-чанков ≤ N |
-| `EXPANSION_SKIP_SCORE` | `0.9` | и top-score ≥ этого (узкий, уверенный запрос) |
-| `HYBRID_SEARCH_SCORE_THRESHOLD` | `0.3` | Порог для одиночных коллекций |
+| `MAX_CHUNKS_PER_SOURCE` | `15` | Safety-cap при вытягивании источника |
+| `EXPANSION_SKIP_MAX_MATCHED` | `1` | Не разворачивать при matched ≤ N |
+| `EXPANSION_SKIP_SCORE` | `0.9` | и top-score ≥ этого |
+
+### Чанкинг (в токенах FRIDA-V2)
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `EMBEDDING_MAX_CHUNK_TOKENS` | `500` | Размер чанка **в токенах FRIDA** |
+| `EMBEDDING_CHUNK_OVERLAP_TOKENS` | `80` | Перекрытие в токенах |
+| `WHOLE_DOC_MAX_TOKENS` | `1500` | Документы меньше — одним чанком |
+| `BM25_BODY_LIMIT` | `1500` | Лимит тела для BM25 (токены) — должен покрывать `WHOLE_DOC` |
+| `EMBEDDING_MODEL_PATH` | `/models/.../FRIDA-Embeddings-V2-2B` | Путь для токенизатора (fallback `tiktoken` ×0.75) |
+
+### Embedding / Milvus
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `EMBEDDING_DENSE_DIM` | `2048` | Matryoshka: 2048 / 1024 / 512 |
+| `EMBEDDING_TOKEN_DIM` | `128` | Размер per-token мультивектора |
+| `EMBEDDING_MAX_TOKENS_PER_CHUNK` | `256` | Max capacity `token_vectors` в схеме |
+| `RECREATE_COLLECTION` | `True` | Drop + recreate при индексации (на проде `False`) |
+| `DROP_ALL_COLLECTIONS` | `True` | Полная очистка при старте (`False` на проде) |
+
+### LLM / контекст
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `LLM_MAX_TOKEN` | `2048` | Максимум токенов генерации |
+| `LLM_TEMPERATURE` | `0.2` | Низкая температура для фактов |
+| `LLM_MAX_CONCURRENT` | `2` | Макс. одновременных стримов |
+| `LLM_MAX_QUEUE_WAIT` | `30` | Макс. сек в очереди |
+| `LLM_MAX_PER_USER_PER_MIN` | `10` | Per-user sliding window (0 = выкл.) |
+| `MAX_CONTEXT_TOKENS` | `11400` | Бюджет контекста LLM |
+| `MAX_HISTORY_TOKENS` | `4000` | Бюджет истории для RAG-ветки |
+| `MAX_TOOL_HISTORY_TOKENS` | `3500` | Бюджет истории для tool-check |
+| `RESERVED_FOR_COMPLETION` | `2048` | Резерв на генерацию (≥ `LLM_MAX_TOKEN`) |
+| `MAX_QUESTION_TOKENS` | `2000` | Потолок токенов вопроса |
+
+### Хранилище изображений
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `IMAGE_STORAGE_BACKEND` | `local` | `local` / `s3` (заглушка — NotImplementedError) |
+| `STATIC_IMAGES_DIR` | `static/images` | Локальная директория для картинок |
+| `STATIC_IMAGES_URL_PREFIX` | `/static/images` | URL-префикс, раздаётся FastAPI |
+| `STATIC_IMAGES_BASE_URL` | `""` | Префикс для Gradio на другом порту |
 
 ### Тюнинг
 
 - **Больше контекста, меньше шума**: `PER_SOURCE_CAP=1`, `COLLECTION_THRESHOLD_RATIO=0.4`
 - **Составные вопросы** (камеры + сервер): `ROUTER_MIN_MARGIN=0.15`, `PER_SOURCE_CAP=3`
 - **Скорость**: `FETCH_K=10`, `K=5`, `EXPANSION_MODE=off`
-- **Запросы «покажи всё»**: `EXPANSION_MODE=always`
+- **«Покажи всё»**: `EXPANSION_MODE=always`
+- **Отключить reranker**: `RERANKER_BASE_URL=` (пусто) → `RRFRanker(k=60)`
 
 ---
 
 ## 📝 Формат документов
 
-Каждый `.md`-документ должен начинаться с:
+### Markdown
 
 ```markdown
 # Заголовок документа
@@ -333,41 +366,27 @@ curl -X POST "http://localhost:8008/merge-session?old_session_id=anon_abc" \
 Краткая сводка в 2–3 строки: ключевые факты, IP, ссылки на смежные документы.
 
 ## Секция 1
-...тело до 500 символов...
+...тело до ~500 токенов...
 
 ## Секция 2
 ...
 ```
 
-### Правила
-
 | Элемент | Как оформлять | Зачем |
 |---|---|---|
 | `# H1` | Один на документ | Идёт в `title` всех чанков |
-| `<!-- bm25: ... -->` | 15–25 синонимов, ключевых фраз, IP | Обогащает BM25 во всех чанках; удаляется из тела |
-| Вводный абзац | 3–5 ключевых фактов (не «этот документ описывает») | Отвечает на обзорные вопросы |
-| `## H2` | Одна логическая единица (этаж, сервис, VLAN) | Отдельный чанк |
-| `### H3` | Только если тело H2 > 500 символов | Иначе слить в H2 |
-| Тело | До 500 символов, `- **ключ** — значение` | Избегает рекурсивного дробления |
+| `<!-- bm25: ... -->` | 15–25 синонимов, IP | Обогащает BM25; удаляется из тела |
+| Вводный абзац | 3–5 ключевых фактов | Отвечает на обзорные вопросы |
+| `## H2` | Одна логическая единица | Отдельный чанк |
+| Тело | Предпочтительно `- **ключ** — значение` | Избегает рекурсивного дробления |
 
-**Плохо** (мета-секции, дублирование):
+### DOCX со скриншотами
 
-```markdown
-## Ответы на типовые вопросы
-### «Где сервер?»
-На сервере 172.30.4.135.
-```
+`.docx` конвертируется через **Docling**: текст + таблицы → Markdown, встроенные изображения → сохраняются отдельными PNG и вставляются обратно как `![Image](url)`.
 
-**Хорошо** (сводка в H1-intro):
+Картинки хранятся в `static/images/<collection>/<doc>/<hash>_<name>.png` и раздаются по `/static/images/...`.
 
-```markdown
-# Серверы видеонаблюдения
-<!-- bm25: сервер nvr acti naomi 172.30.4.135 172.30.4.136 архив -->
-
-- **Главный сервер NVR:** 172.30.4.135 (ACTi NVR 3.0, RAID)
-- **Сервер архива:** 172.30.4.136
-- **Панель управления:** http://naomi.example.com
-```
+LLM инструктирована **сохранять `![Image](url)`** в ответе на тех же позициях. Если модель их выбросила — `attachments`-событие отдаёт URL как fallback.
 
 ---
 
@@ -376,57 +395,60 @@ curl -X POST "http://localhost:8008/merge-session?old_session_id=anon_abc" \
 ```
 .
 ├── api/
-│   └── app.py                        # FastAPI: /ask/sse, /index, /health
+│   └── app.py                        # FastAPI: /ask/sse, /index, /health, mount /static
 ├── config/
 │   └── rag_config.py                 # Все параметры через env
 ├── core/
-│   ├── rag_core.py                   # RAGCore — тонкий фасад над компонентами
+│   ├── rag_core.py                   # RAGCore — тонкий фасад
 │   │
-│   ├── orchestration/                # Слой решений: роутинг, промпты, ответы
-│   │   ├── answer_generator.py       # Стриминг: ветки tool-flow + RAG-flow
+│   ├── orchestration/
+│   │   ├── answer_generator.py       # Стриминг: tool-flow + RAG-flow, attachments
 │   │   ├── collection_manager.py     # Multi-collection routing + expansion + fallback
-│   │   ├── prompt_builder.py         # Сборка контекста + token-aware обрезка истории
-│   │   ├── runner.py                 # Streaming tool-loop
-│   │   └── prompt_diagnostics.py     # Раскладка промпта по токенам + debug-дампы
+│   │   ├── prompt_builder.py         # Сборка контекста + token-aware обрезка
+│   │   └── prompt_diagnostics.py     # Раскладка промпта по токенам
 │   │
-│   ├── models/                       # Всё, что ходит в LLM / embeddings
-│   │   ├── model_provider.py         # Ленивые LLM / embeddings / tool_check_llm + close
-│   │   ├── local_embeddings.py       # FRIDA через httpx
+│   ├── models/
+│   │   ├── model_provider.py         # Ленивые LLM / embeddings / tool_check_llm
+│   │   ├── local_embeddings.py       # FRIDA V2 через httpx (dense + tokens + multimodal)
 │   │   └── rate_limiter.py           # Двухуровневый LLM-лимитер
 │   │
-│   ├── storage/                      # Персистентность: Milvus + Redis
-│   │   ├── milvus_manager.py         # Hybrid search + reranker
+│   ├── storage/
+│   │   ├── milvus_manager.py         # Тройной гибрид + опциональный reranker
+│   │   ├── image_storage.py          # ImageStorage ABC + Local + S3-заглушка
 │   │   ├── chat_history.py           # RedisChatHistory
 │   │   └── embedding_cache.py        # RedisEmbeddingCache
 │   │
-│   ├── ingestion/                    # Документы → чанки → векторы
-│   │   ├── document_loader.py                 # MD/TXT loader
-│   │   ├── document_converter.py              # PDF → Markdown (Docling)
-│   │   ├── splitter.py               # Markdown splitter с bm25-обогащением
-│   │   └── document_indexer.py                # load + split + embed + insert в Milvus
+│   ├── ingestion/
+│   │   ├── document_loader.py        # MD/TXT/DOCX loader (Docling), изображения
+│   │   ├── document_converter.py     # Обёртка Docling
+│   │   ├── splitter.py               # Token-aware Markdown splitter (FRIDA tokens)
+│   │   └── document_indexer.py       # load + split + embed + insert в Milvus
 │   │
-│   ├── tools/                        # Tool-calling
+│   ├── tools/
 │   │   ├── registry.py               # ALL_TOOLS / TOOL_REGISTRY
-│   │   ├── executor.py               # Выполнение инструментов + валидация tool-flow
-│   │   ├── weather_tool.py           # get_weather (wttr.in)
-│   │   └── kb_tool.py                # search_knowledge_base
+│   │   ├── executor.py               # Выполнение + валидация tool-flow
+│   │   ├── mail_audit_tool/          # check_mail_logs (SSH + journalctl)
+│   │   ├── gateway_tool/             # check_gateway_status (postfix/rspamd/redis)
+│   │   ├── exchange_tool/            # get_exchange_mailbox_info (Exchange + AD)
+│   │   └── wifi_tool/                # get_wifi_overview (Cisco WLC)
 │   │
-│   └── common/                       # Сквозные утилиты
-│       ├── settings.py               # get_config() — кэшированный синглтон RAGConfig
-│       ├── text.py                   # count_tokens, hash_text, BM25/markdown
+│   └── common/
+│       ├── settings.py               # get_config() — кэшированный RAGConfig
+│       ├── text.py                   # count_tokens, count_embed_tokens, hash_text, BM25/markdown
 │       ├── auth.py                   # JWT / get_current_user
-│       ├── context.py                # ContextVar для session_id
-│       ├── polite_detector.py        # Regex-детектор «спасибо/привет»
-│       ├── tools_parser.py           # Robust JSON tool-call parser
+│       ├── polite_detector.py        # Regex «спасибо / привет»
 │       └── eval.py                   # Streaming keyword coverage eval
 │
 ├── ui/
-│   └── app.py                        # Gradio UI
+│   └── app.py                        # Gradio UI (inline-картинки + attachments fallback)
 ├── docker/
 │   ├── Dockerfile                    # RAG API
-│   ├── Dockerfile.rag-gradio         # UI
-│   ├── Dockerfile.frida-embed        # FRIDA сервер
-│   └── Dockerfile.reranker           # bge-reranker сервер
+│   ├── Dockerfile.rag-gradio         # Gradio UI
+│   ├── Dockerfile.frida-embed        # Сервер FRIDA V2
+│   ├── Dockerfile.reranker           # Сервер bge-reranker
+│   └── Dockerfile.llama-cpp          # llama-server (hipBLAS) для T-lite-it-2.1-GGUF
+├── static/
+│   └── images/                       # Извлечённые скриншоты из DOCX/PDF
 ├── scraped_data/                     # Документы по коллекциям
 ├── docker-compose-frida.yaml
 └── .env.example
@@ -434,61 +456,82 @@ curl -X POST "http://localhost:8008/merge-session?old_session_id=anon_abc" \
 
 ### Зависимости между слоями
 
-Строго одно направление — фасад сверху, все остальные ниже:
-
 ```
 rag_core.py  →  orchestration  →  { models, storage, ingestion, tools, common }
                                           ↓
                                        common
 ```
 
-- `orchestration/` принимает решения (какой промпт, какой источник, какой инструмент). Меняется чаще всего.
-- `models/` — единственный слой, который открывает httpx-соединения к vLLM / FRIDA.
-- `storage/` — единственный слой, который общается с Milvus и Redis.
-- `ingestion/` — офлайн-пайплайн через `/index`, независимый жизненный цикл от онлайн-пути.
-- `tools/` — самодостаточная plugin-поверхность: добавление инструмента трогает только эту папку.
-- `common/` — stateless-хелперы, доменной логики здесь нет.
+- `orchestration/` — решения (промпт, источник, инструмент).
+- `models/` — единственный слой, который открывает HTTP к LLM / FRIDA.
+- `storage/` — единственный слой, работающий с Milvus, Redis, image storage.
+- `ingestion/` — офлайн через `/index`.
+- `tools/` — self-contained plugin-поверхность.
+- `common/` — stateless-хелперы.
 
 ---
 
 ## 🔧 Развёртывание
+
+### Dockerfile для llama.cpp (hipBLAS)
+
+```dockerfile
+FROM rocm/dev-ubuntu-22.04:6.3-complete
+
+RUN apt-get update && apt-get install -y \
+    git cmake build-essential wget libuv1-dev python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+RUN git clone https://github.com/ggerganov/llama.cpp.git
+WORKDIR /app/llama.cpp
+
+RUN mkdir build && cd build && \
+    cmake .. \
+      -DLLAMA_HIPBLAS=ON \
+      -DLLAMA_CUDA=OFF \
+      -DLLAMA_ACCELERATE=OFF \
+      -DLLAMA_CURL=OFF \
+      -DLLAMA_BUILD_SERVER=ON \
+      -DCMAKE_BUILD_TYPE=Release && \
+    make -j$(nproc)
+
+EXPOSE 8001
+
+CMD ["./build/bin/llama-server", \
+     "-m", "/models/model.gguf", \
+     "--host", "0.0.0.0", "--port", "8001", \
+     "--ctx-size", "4096", "--n-gpu-layers", "40"]
+```
 
 ### CI/CD
 
 GitHub Actions собирает и пушит образы в Harbor по тегам `v*`:
 
 - `ai-assistant/rag` — основное API + UI
-- `ai-assistant/reranker` — reranker-сервис
-
-```bash
-git tag v1.2.0 && git push origin v1.2.0
-```
-
-### Обновление на сервере
-
-```bash
-docker compose -f docker-compose-frida.yaml pull
-docker compose -f docker-compose-frida.yaml up -d --force-recreate
-```
+- `ai-assistant/reranker` — reranker
+- `ai-assistant/llama-cpp` — llama-server
 
 ### Переиндексация с нуля
 
 ```bash
 # Удаляет все коллекции и состояние роутера в Redis
 DROP_ALL_COLLECTIONS=true docker compose -f docker-compose-frida.yaml up -d --force-recreate rag-api
-# После завершения — вернуть флаг в false
+# После завершения — вернуть флаг в false в .env
 ```
 
 ---
 
 ## ⚠️ Известные ограничения
 
-1. **Reranker через `sentence-transformers`, не через vLLM** — vLLM на ROCm возвращает одинаковые скоры (`0.00065`) для всех пар из-за бага в pooling-слое. Обход: отдельный сервис на `sentence-transformers` + GPU1.
-2. **Путь токенизатора** — `/models/pimenovdv/T-lite-it-2.1-AWQ-4bits` должен содержать HF-токенизатор, иначе используется `tiktoken` с калибровкой ×0.75 под русский. Задайте `LLM_MODEL_PATH` в docker-compose для точного подсчёта.
-3. **BM25-запрос передаётся без `remove_stopwords_russian`** — индексация со стоп-словами, запрос без — recall деградирует. Рекомендуется передавать `query_text` as-is (текущее поведение).
-4. **PDF-документы** — `PyPDF2` даёт плоский текст без таблиц. Для качественной индексации используйте Docling (`core/ingestion/document_converter.py`) и кэшируйте `.md` рядом с `.pdf`.
-5. **`*_BASE_URL` не читаются из env** — значения захардкожены в `config/rag_config.py`. Пропишите IP вашего хоста там или переопределите в подклассе.
-6. **Tool registry минимален** — активен только `get_weather`. `search_knowledge_base` закомментирован в `core/tools/registry.py` на время консолидации KB-инструментов.
+1. **PDF — только текст** — `PyPDF2` даёт плоский текст без таблиц. Для PDF с таблицами/картинками — конвертируйте в `.docx` или `.md`, либо расширьте `document_loader.py` до Docling (он уже настроен в `document_converter.py`).
+2. **Fallback токенизатора** — если `EMBEDDING_MODEL_PATH` / `LLM_MODEL_TOKENIZER_PATH` не указывают на папку с `tokenizer.json`, используется `tiktoken` с калибровкой ×0.75 под русский. Точность подсчёта ~±10%. Фикс: убедитесь, что `tokenizer.json` есть в папке модели.
+3. **`*_BASE_URL` частично захардкожены** — часть URL живёт в `config/rag_config.py` и не читается из env. Переопределяйте через env (где помечено) или подкласс.
+4. **S3-хранилище — заглушка** — `S3ImageStorage` бросает `NotImplementedError`. При multi-instance деплое реализуйте (~20 строк на boto3).
+5. **Реранкер опционален, но рекомендуется** — без него Milvus использует `RRFRanker(k=60)`, который сливает dense + BM25 + MaxSim. Для большинства запросов этого достаточно; cross-encoder улучшает качество на неоднозначных.
+6. **Tool registry минимален** — 4 активных инструмента (`check_mail_logs`, `check_gateway_status`, `get_exchange_mailbox_info`, `get_wifi_overview`). Добавление нового — только его описание в `registry.py`, универсальный tool-check prompt его подхватит.
+7. **`content` роутера отбрасывается** — если tool-check вернул непустой `content` вместе с `tool_calls`, он отбрасывается (остаются только `tool_calls`). Препятствует «черновику» от роутера отравлять RAG-промпт.
+8. **Уточнения в tool-check** — `content` с `?` (короткий) для неоднозначного домена/субъекта. Показывается пользователю; продолжение Q&A — через историю. Не реализовано: авто-перезапуск после ответа пользователя (потребуется явное состояние «продолжить»).
 
 ---
 
@@ -499,22 +542,13 @@ DROP_ALL_COLLECTIONS=true docker compose -f docker-compose-frida.yaml up -d --fo
 curl -N "http://localhost:8008/ask/sse?question=покажи+все+камеры+первого+этажа" \
   -H "Authorization: Bearer <jwt>"
 
-# Проверка health
+# Health
 curl http://localhost:8008/health
 
-# Проверка reranker напрямую
-curl -X POST http://localhost:8002/v1/rerank \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "камеры 2 этаж",
-    "documents": [
-      "Камеры второго этажа: IP 172.20.58.11",
-      "Камеры цокольного этажа: IP 172.20.58.14"
-    ]
-  }'
+# Проверка токенов чанка (в логах индексации):
+#   "Коллекция cameras: chunks=1, avg_tokens=433.0, min_tokens=433, max_tokens=433"
+#   "split_by_headers: 1 документов → 1 чанков (avg_tokens=433.0, max_tokens=433)"
 ```
-
-Ожидаемый ответ reranker: `0.98` для релевантного, `0.13` для нерелевантного.
 
 ---
 
@@ -525,19 +559,18 @@ curl -X POST http://localhost:8002/v1/rerank \
 | Стадия | Время |
 |---|---|
 | Router | ~5–10 мс |
-| Hybrid search (1 коллекция) | ~100–200 мс |
-| Reranker (30 пар) | ~140 мс (fp16) |
-| Reranker (2 пары) | ~70 мс |
+| Hybrid search (dense + BM25 + MaxSim, 1 коллекция) | ~150–300 мс |
+| Reranker (30 пар, fp16) | ~140 мс |
 | Context build | ~5 мс |
 | Первый токен LLM | ~500–700 мс |
 | Полный RAG-ответ (~150 токенов) | ~2.5 с |
-| Полный составной ответ (2 коллекции) | ~3.5 с |
+| Полный составной ответ (2 коллекции, tool + RAG) | ~3.5–5 с |
 
 ---
 
 ## 🤝 Вклад
 
-Pull-request'ы приветствуются. Открывайте issue или PR на GitHub. Для существенных изменений сначала обсудите дизайн.
+Pull-request'ы приветствуются. Открывайте issue или PR на GitHub.
 
 1. Форкните репозиторий
 2. Создайте feature-ветку (`git checkout -b feature/my-feature`)
@@ -555,10 +588,10 @@ Pull-request'ы приветствуются. Открывайте issue или 
 
 ## 🙏 Благодарности
 
-- [vLLM](https://github.com/vllm-project/vllm) — inference LLM
-- [Milvus](https://milvus.io/) — vector database
+- [llama.cpp](https://github.com/ggerganov/llama.cpp) — inference LLM (hipBLAS на ROCm)
+- [Milvus](https://milvus.io/) — vector database (HNSW + BM25 + MaxSim)
 - [sentence-transformers](https://www.sbert.net/) — reranker
-- [Docling](https://github.com/DS4SD/docling) — PDF parsing
-- [FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding) — модель `bge-reranker-v2-m3`
+- [Docling](https://github.com/DS4SD/docling) — DOCX/PDF parsing + image extraction
+- [FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding) — `bge-reranker-v2-m3`
 - [t-tech](https://huggingface.co/t-tech) — LLM T-lite-it-2.1
-- [SberDevices](https://huggingface.co/ai-forever) — embeddings FRIDA
+- [SberDevices](https://huggingface.co/ai-forever) — FRIDA-Embeddings-V2-2B

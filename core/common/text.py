@@ -21,7 +21,7 @@ import re
 import time as _time
 import json
 import tiktoken
-from typing import Optional
+from typing import Optional, List
 from langchain_core.messages import BaseMessage
 
 import config.rag_config
@@ -39,6 +39,14 @@ _last_attempt = 0.0
 RETRY_INTERVAL = 86400.0
 
 
+# ── Токенизатор эмбеддинга (FRIDA-V2) ───────────────────────────
+
+_embed_tokenizer = None
+_embed_tokenizer_failed = False
+_embed_last_attempt = 0.0
+EMBED_RETRY_INTERVAL = 86400.0
+
+
 def _resolve_model_path() -> Optional[str]:
     """
     Определяет путь к папке модели по приоритету:
@@ -52,6 +60,24 @@ def _resolve_model_path() -> Optional[str]:
 
     try:
         return get_config().LLM_MODEL_TOKENIZER_PATH
+    except Exception:
+        return None
+
+
+def _resolve_embed_model_path() -> Optional[str]:
+    """
+    Путь к папке модели FRIDA-V2 для токенизатора.
+    Приоритет:
+      1. env EMBEDDING_MODEL_PATH (проброшено из docker-compose)
+      2. config.RAGConfig.EMBEDDING_MODEL_PATH (если поле добавлено)
+      3. None — fallback на tiktoken
+    """
+    path = os.getenv("EMBEDDING_MODEL_PATH")
+    if path:
+        return path
+
+    try:
+        return get_config().EMBEDDING_MODEL_PATH
     except Exception:
         return None
 
@@ -101,6 +127,52 @@ def _load_native_tokenizer():
         return None
 
 
+def _load_embed_tokenizer():
+    """
+    Ленивая загрузка токенизатора FRIDA-V2.
+    При первой ошибке — флаг _embed_tokenizer_failed, чтобы не пытаться
+    снова на каждый вызов (аналогично _load_native_tokenizer для LLM).
+    """
+    global _embed_tokenizer, _embed_tokenizer_failed, _embed_last_attempt
+
+    if _embed_tokenizer is not None:
+        return _embed_tokenizer
+
+    now = _time.monotonic()
+    if _embed_tokenizer_failed and (now - _embed_last_attempt) < EMBED_RETRY_INTERVAL:
+        return None
+    _embed_last_attempt = now
+
+    path = _resolve_embed_model_path()
+    if not path:
+        logger.warning(
+            "EMBEDDING_MODEL_PATH не задан — используется tiktoken fallback для "
+            "подсчёта токенов эмбеддинга. Задайте EMBEDDING_MODEL_PATH в "
+            "docker-compose для точного подсчёта (FRIDA-V2 токенизатор)."
+        )
+        _embed_tokenizer_failed = True
+        return None
+
+    try:
+        from transformers import AutoTokenizer
+        _embed_tokenizer = AutoTokenizer.from_pretrained(
+            path,
+            trust_remote_code=True,
+            local_files_only=True,
+        )
+        _embed_tokenizer_failed = False
+        logger.info("Токенизатор эмбеддинга (FRIDA-V2) загружен: %s", path)
+        return _embed_tokenizer
+    except Exception as e:
+        logger.warning(
+            "Не удалось загрузить токенизатор эмбеддинга из %s (%s). "
+            "Использую tiktoken с калибровкой под русский.",
+            path, e,
+        )
+        _embed_tokenizer_failed = True
+        return None
+
+
 def _get_fallback_tokenizer():
     global _fallback_tokenizer
     if _fallback_tokenizer is None:
@@ -111,6 +183,12 @@ def _get_fallback_tokenizer():
 def get_tokenizer():
     """Родной токенизатор модели, если доступен, иначе tiktoken cl100k_base."""
     native = _load_native_tokenizer()
+    return native if native is not None else _get_fallback_tokenizer()
+
+
+def get_embed_tokenizer():
+    """Токенизатор FRIDA-V2, если доступен, иначе tiktoken cl100k_base."""
+    native = _load_embed_tokenizer()
     return native if native is not None else _get_fallback_tokenizer()
 
 
@@ -148,6 +226,23 @@ def count_tokens(text: Optional[str], tokenizer=None) -> int:
     return int(len(_encode(tokenizer, text)) * 0.75)
 
 
+def count_embed_tokens(text: Optional[str], tokenizer=None) -> int:
+    """
+    Считает токены для эмбеддинга (FRIDA-V2).
+    Fallback — tiktoken с калибровкой под русский (как у count_tokens).
+    """
+    if tokenizer is None:
+        tokenizer = get_embed_tokenizer()
+
+    if not text:
+        return 0
+
+    if tokenizer is _embed_tokenizer and _embed_tokenizer is not None:
+        return len(_encode(tokenizer, text))
+
+    return int(len(_encode(tokenizer, text)) * 0.75)
+
+
 def truncate_text_by_tokens(text: str, max_tokens: int, tokenizer=None) -> str:
     if tokenizer is None:
         tokenizer = get_tokenizer()
@@ -174,8 +269,13 @@ def clean_md_content(content: str) -> str:
     if not content:
         return ""
     content = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
-    content = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", content)
-    content = re.sub(r"!\[([^\]]*)\]\([^\)]+\)", "", content)
+    # НЕ трогаем markdown-картинки — они нужны:
+    #   - для _extract_image_refs (сопоставление URL → metadata)
+    #   - для LLM (видит, что тут скриншот)
+    # Для обычных ссылок [text](url) — negative lookbehind, чтобы не откусить
+    # `[alt](url)` часть от `![alt](url)`.
+    content = re.sub(r"(?<!!)\[([^\]]+)\]\([^\)]+\)", r"\1", content)
+    # УДАЛИТЬ строку: content = re.sub(r"!\[([^\]]*)\]\([^\)]+\)", "", content)
     content = re.sub(r"\n\s*\n", "\n\n", content)
     return content.strip()
 
@@ -237,3 +337,23 @@ def count_msg_tokens(m: BaseMessage, *, include_role: bool = False) -> int:
         base += count_tokens(str(tool_call_id))
 
     return base
+
+
+def parse_image_urls(raw) -> List[str]:
+    """Парсит поле image_url из Milvus в список URL."""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(u) for u in raw if u]
+    s = str(raw).strip()
+    if not s:
+        return []
+    if s.startswith("["):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return [str(u) for u in parsed if u]
+        except json.JSONDecodeError:
+            pass
+    # Legacy: одиночный URL (не JSON)
+    return [s]

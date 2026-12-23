@@ -45,6 +45,8 @@ class ModelProvider:
                 model=self.config.EMBEDDING_NAME,
                 base_url=self.config.EMBEDDING_BASE_URL,
                 timeout=60,
+                dense_dim=self.config.EMBEDDING_DENSE_DIM,
+                return_tokens=True,
             )
         return self._embeddings
 
@@ -130,8 +132,8 @@ class ModelProvider:
 
     async def warmup(self) -> None:
         try:
-            await self.embeddings.embed_query("warmup")
-            logger.info("✅ Embeddings прогреты")
+            await self.embeddings.embed_query_full("warmup", return_tokens=True)
+            logger.info("✅ Embeddings прогреты (dense + tokens)")
         except Exception as e:
             logger.warning("⚠️ Embeddings warmup failed: %s", e)
 

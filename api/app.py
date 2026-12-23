@@ -1,17 +1,19 @@
 # api/app.py
 
 import json
+
 import config.logging_config  # noqa: F401 — настраивает логи ДО core.*
 
 import logging
 
 from core.common.auth import get_current_user
-
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
 from fastapi import FastAPI, Query, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
@@ -63,6 +65,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_static_dir = Path(cfg.PROJECT_ROOT) / "static"
+if _static_dir.exists():
+    app.mount("/static", StaticFiles(directory=str(_static_dir)), name="static")
+    logger.info("📁 Static mounted: %s → /static", _static_dir)
+else:
+    logger.warning(
+        "⚠️ Директория static не найдена (%s) — скриншоты не будут раздаваться. "
+        "Проверьте STATIC_IMAGES_DIR в .env.",
+        _static_dir,
+    )
 
 # ─── Публичный /health ───────────────────────────────────────
 @app.get("/health")

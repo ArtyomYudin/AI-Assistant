@@ -54,8 +54,13 @@ class RAGCore:
         )
 
         self.splitters = SplitterManager(
-            self.config.CHUNK_SIZE,
-            self.config.CHUNK_OVERLAP,
+            # self.config.CHUNK_SIZE,
+            # self.config.CHUNK_OVERLAP,
+            max_chunk_tokens=self.config.EMBEDDING_MAX_CHUNK_TOKENS,
+            chunk_overlap_tokens=self.config.EMBEDDING_CHUNK_OVERLAP_TOKENS,
+            whole_doc_max_tokens=self.config.WHOLE_DOC_MAX_TOKENS,
+            bm25_body_limit_tokens=self.config.BM25_BODY_LIMIT,
+
         )
 
         self.models = ModelProvider(self.config)
@@ -65,7 +70,7 @@ class RAGCore:
             config=self.config,
             splitters=self.splitters,
             models=self.models,
-            milvus=self.milvus,
+            # milvus=self.milvus,
         )
 
         self.embedding_cache = RedisEmbeddingCache(
@@ -81,6 +86,7 @@ class RAGCore:
             models=self.models,
             load_documents_fn=self.indexer.load_documents,
             get_embedding_cached_fn=self._get_embedding_cached,
+            get_tokens_cached_fn=self._get_tokens_cached,
         )
 
         self.llm_limiter = LLMRateLimiter(
@@ -130,22 +136,62 @@ class RAGCore:
             self._history_cache[session_id] = h
         return h
 
-    async def _get_embedding_cached(self, query: str) -> Optional[List[float]]:
+    # async def _get_embedding_cached(self, query: str) -> Optional[List[float]]:
+    #     cached = self.embedding_cache.get(query)
+    #     if cached is not None:
+    #         return cached
+    #     try:
+    #         emb = await self.models.embeddings.embed_query(query)
+    #     except (httpx.HTTPError, ValueError, RuntimeError) as e:
+    #         logger.warning("Ошибка эмбеддинга запроса: %s", e)
+    #         return None
+    #
+    #     try:
+    #         self.embedding_cache.set(query, emb)
+    #     except Exception as e:  # ← остаётся, но с явной причиной
+    #         # Redis не критичен для корректности ответа — только для latency
+    #         logger.warning("Не удалось закэшировать эмбеддинг: %s", e)
+    #     return emb
+
+
+    async def _get_embedding_full_cached(self, query: str) -> Optional[dict]:
+        """Возвращает {'dense': List[float], 'tokens': Optional[List[List[float]]]}
+        через один HTTP-вызов к embeddings API. Кэшируется одним ключом.
+        """
         cached = self.embedding_cache.get(query)
-        if cached is not None:
+        if cached is not None and isinstance(cached, dict) and "dense" in cached:
             return cached
+
         try:
-            emb = await self.models.embeddings.embed_query(query)
-        except (httpx.HTTPError, ValueError, RuntimeError) as e:
-            logger.warning("Ошибка эмбеддинга запроса: %s", e)
+            # Требуется новый метод на embeddings-клиенте (см. раздел про ModelProvider)
+            result = await self.models.embeddings.embed_query_full(
+                query,
+                dense_dim=self.config.EMBEDDING_DENSE_DIM,
+                return_tokens=True,
+            )
+        except Exception as e:
+            logger.warning("Ошибка получения полного эмбеддинга: %s", e)
+            # Backward-compat: если в кэше лежал старый формат (голый dense-list)
+            if cached is not None and isinstance(cached, list):
+                return {"dense": cached, "tokens": None}
             return None
 
         try:
-            self.embedding_cache.set(query, emb)
-        except Exception as e:  # ← остаётся, но с явной причиной
-            # Redis не критичен для корректности ответа — только для latency
-            logger.warning("Не удалось закэшировать эмбеддинг: %s", e)
-        return emb
+            self.embedding_cache.set(query, result)
+        except Exception as e:
+            logger.warning("Не удалось закэшировать полный эмбеддинг: %s", e)
+        return result
+
+
+    async def _get_embedding_cached(self, query: str) -> Optional[List[float]]:
+        full = await self._get_embedding_full_cached(query)
+        return full["dense"] if full else None
+
+
+    async def _get_tokens_cached(self, query: str) -> Optional[List[List[float]]]:
+        full = await self._get_embedding_full_cached(query)
+        return full.get("tokens") if full else None
+
 
     # ── Загрузка / индексация ───────────────────────────────────
 

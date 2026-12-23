@@ -66,6 +66,31 @@ def new_session_id() -> str:
 
 
 # ─── Диалог ───────────────────────────────────────────────────
+def _render_attachments_md(attachments: list[dict], base_url: str = "") -> str:
+    """
+    Рендер вложений в markdown для Gradio ChatInterface.
+    base_url — префикс для относительных URL (`/static/...`).
+    Если пусто — используется URL как есть (работает, когда Gradio
+    раздаёт static сам; иначе картинка не загрузится, но UI не упадёт).
+    """
+    if not attachments:
+        return ""
+    base = base_url.rstrip("/")
+    parts = ["\n\n---\n**📷 Скриншоты:**\n"]
+    for a in attachments:
+        url = a.get("url") or ""
+        title = a.get("title") or ""
+        if not url:
+            continue
+        if base and url.startswith("/"):
+            full_url = f"{base}{url}"
+        else:
+            full_url = url
+        alt = title.replace("]", "").replace("[", "") if title else "скриншот"
+        parts.append(f"\n![{alt}]({full_url})\n")
+    return "".join(parts)
+
+
 async def chat_answer_stream(message: str, history: list, session_id: str):
     if not session_id:
         session_id = new_session_id()
@@ -73,15 +98,46 @@ async def chat_answer_stream(message: str, history: list, session_id: str):
 
     full = ""
     buffer = ""
+    attachments: list[dict] = []
+
     async for chunk in rag.qa_chain_with_history(message, user_id=session_id):
-        text = chunk.get("text") if isinstance(chunk, dict) else str(chunk)
+        # legacy: если пришла строка (не должно, но на всякий случай)
+        if not isinstance(chunk, dict):
+            buffer += str(chunk)
+            continue
+
+        ctype = chunk.get("type")
+
+        # ── attachments: копим, не падаем на отсутствии "text" ──
+        if ctype == "attachments":
+            items = chunk.get("items") or []
+            if items:
+                attachments.extend(items)
+            continue
+
+        # ── status/info/error → в тот же buffer (видны пользователю) ──
+        text = chunk.get("text") or ""
+        if not text:
+            continue
+
         buffer += text
         if len(buffer) >= 10:
             full += buffer
             buffer = ""
             yield full
+
     if buffer:
         full += buffer
+
+    if attachments:
+        # base_url из конфига (см. ниже) — для случая, когда Gradio и FastAPI
+        # на разных портах/хостах
+        full += _render_attachments_md(
+            attachments,
+            base_url=getattr(cfg, "STATIC_IMAGES_BASE_URL", "") or "",
+        )
+
+    if full:
         yield full
 
 

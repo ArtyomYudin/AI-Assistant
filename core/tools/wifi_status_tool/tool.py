@@ -14,22 +14,22 @@ WIFI_STATUS_TOOL = [
         "function": {
             "name": "get_wifi_overview",
             "description": (
-                "Wi-Fi сеть с контроллера Cisco WLC 5508 прямо сейчас: "
-                "active_aps_count (активные точки), total_clients (MAC-устройства Wi-Fi), "
-                "clients_by_ssid (по сетям), clients_by_band (2.4/5 GHz), "
-                "access_points (точки: ap_name, model, location, ip, clients_count), "
-                "clients (MAC-устройства, только при count_only=false).\n\n"
-                "Когда использовать:\n"
-                "• «сколько Wi-Fi клиентов», «сколько точек доступа», "
-                "«какая нагрузка на AP», «статус Wi-Fi», «кто подключён к Wi-Fi».\n"
-                "• «клиенты» в этом инструменте — MAC-устройства Wi-Fi.\n\n"
-                "Смежные вопросы:\n"
-                "• почтовые клиенты OWA/ActiveSync/MAPI/IMAP → get_exchange_mailbox_info (query_type='client_access')\n"
-                "• очередь писем и статус почтового шлюза → check_gateway_status\n"
-                "• история конкретных писем → check_mail_logs\n\n"
-                "Правила аргументов:\n"
-                "• Общие вопросы («сколько точек», «сколько клиентов») — count_only=true, фильтры пустые.\n"
-                "• Имена точек (ap_filter) и SSID — латиницей."
+                "Wi-Fi сеть с контроллера Cisco WLC 5508: точки доступа (AP), "
+                "Wi-Fi клиенты (MAC-устройства), SSID, диапазоны 2.4/5 GHz.\n\n"
+
+                "ОБЛАСТЬ: беспроводная сеть Wi-Fi — AP Cisco Aironet/Catalyst, "
+                "SSID, MAC-клиенты, контроллер WLC.\n\n"
+
+                "КОГДА ВЫЗЫВАТЬ:\n"
+                "• «сколько Wi-Fi клиентов», «сколько точек доступа», «нагрузка на AP»\n"
+                "• «статус Wi-Fi», «какие SSID активны», «кто подключён к Wi-Fi»\n"
+                "• «клиенты на точке X» → ap_filter, count_only=true\n"
+                "• «покажи MAC-адреса Wi-Fi клиентов» → count_only=false\n\n"
+
+                "АРГУМЕНТЫ:\n"
+                "• Общие вопросы («сколько точек/клиентов», «статус Wi-Fi») — "
+                "count_only=true, фильтры пустые\n"
+                "• AP и SSID — латиницей"
             ),
             "parameters": {
                 "type": "object",

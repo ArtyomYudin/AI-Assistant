@@ -2,7 +2,7 @@ starlette
 langchain-core
 langchain-text-splitters
 langchain-openai
-pymilvus
+pymilvus>=2.6.10
 PyPDF2
 tiktoken
 tqdm

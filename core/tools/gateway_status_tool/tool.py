@@ -100,7 +100,11 @@ GATEWAY_STATUS_TOOL = [
             "name": "check_gateway_status",
             "description": (
                 "ТЕКУЩЕЕ состояние почтового шлюза (Postfix/Ingrid) прямо сейчас: "
-                "очередь отправки, доверенные сети (mynetworks), статус служб."
+                "очередь отправки, доверенные сети (mynetworks), статус служб.\n\n"
+                
+                "ОБЛАСТЬ: почтовый шлюз. Синонимы и сокращения в вопросах: "
+                "«шлюз», «gateway», «почтовый шлюз», «Postfix», "
+                "«Redis», «mynetworks», «очередь писем», «SMTP-очередь»."
             ),
             "parameters": {
                 "type": "object",

@@ -2,30 +2,37 @@
 
 **English** · [Русский](README.ru.md)
 
-Enterprise-grade RAG system for the IT support knowledge base: CCTV cameras, servers, VLANs, access control, telephony, regulations, and runbooks. Runs on AMD Instinct MI50 (gfx906 / ROCm) and supports hybrid retrieval (dense + BM25), cross-encoder re-ranking, tool-calling, and SSE streaming.
+Enterprise-grade RAG system for the IT support knowledge base: CCTV cameras, servers, VLANs, access control, telephony, regulations, and runbooks. Runs on AMD Instinct MI50 (gfx906 / ROCm) and supports **triple hybrid retrieval** (dense + BM25 + MaxSim), optional cross-encoder re-ranking, tool-calling, and SSE streaming.
 
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-green.svg)](https://fastapi.tiangolo.com/)
 [![Milvus](https://img.shields.io/badge/Milvus-2.6.24-orange.svg)](https://milvus.io/)
 [![ROCm](https://img.shields.io/badge/ROCm-6.3-red.svg)](https://rocm.docs.amd.com/)
-[![vLLM](https://img.shields.io/badge/vLLM-0.32.0-blueviolet.svg)](https://github.com/vllm-project/vllm)
+[![llama.cpp](https://img.shields.io/badge/llama.cpp-hipBLAS-blueviolet.svg)](https://github.com/ggerganov/llama.cpp)
 
 ---
 
 ## ✨ Features
 
-- **Tool-calling works on gfx906** — after switching to `unverbraucht/vllm-gfx906:0.32.0-rocm-7.14` with the `hermes` tool parser, the tool flow works end-to-end. No fallback JSON parser needed.
-- **Multi-collection routing** — a question is automatically routed to one or more Milvus collections (`cameras`, `acti_nvr`, `it_runbooks`, …) by cosine similarity of collection centroids.
-- **Per-collection threshold** — a relative threshold (`max_score × 0.3`) is applied inside each collection so secondary sources don't lose to the leader on compound questions.
-- **Fallback to all collections** — if fewer than `N` documents were found in the selected collections, the retriever automatically scans the rest.
-- **Hybrid search** — HNSW (dense, COSINE) + `SPARSE_INVERTED_INDEX` (BM25) via native Milvus `FunctionType.BM25`.
-- **Small-to-big expansion** — for broad-intent queries ("all cameras", "full list"), the whole source document is pulled into the context using the `chunk_index` ordering. Smart mode detects broad intent and lowers the threshold.
-- **Follow-up detection** — short pronoun-type queries ("which ones?", "more", "show me") stay on the previously used collection.
-- **Cross-encoder re-ranking** — `BAAI/bge-reranker-v2-m3` via `sentence-transformers`, ~140 ms per 30 pairs on MI50.
-- **Token-aware context** — history truncation by tokens, summary of skipped messages, deterministic document ordering by score, `source`-aware fallback.
-- **Streaming via SSE** — `/ask/sse` yields tokens as they are generated.
-- **Redis cache** — chat history (TTL 7 days) + query embeddings (TTL 24 hours) + router state.
-- **Two-tier LLM rate limiter** — concurrent stream limit (`LLM_MAX_CONCURRENT`) with queue, plus a sliding-window per-user limit (`LLM_MAX_PER_USER_PER_MIN`).
+- **FRIDA-Embeddings-V2-2B** — multimodal embeddings: dense (2048, Matryoshka 2048/1024/512) + per-token multivectors (128-dim). Supports both text and images natively.
+- **Triple hybrid retrieval** — dense (HNSW, COSINE) + BM25 (`SPARSE_INVERTED_INDEX`, native Milvus `FunctionType.BM25`) + **MaxSim / ColBERT-style late interaction** over `token_vectors[emb]`. Optional external reranker (`bge-reranker-v2-m3`) as the final stage; `RRFRanker(k=60)` when no external reranker is configured.
+- **Token-aware chunking** — chunk size measured in **FRIDA tokens** via the model's own tokenizer, not in characters. Fallback to `tiktoken` with Russian calibration when the tokenizer is not available.
+- **Whole-doc preservation** — documents up to `WHOLE_DOC_MAX_TOKENS=1500` are kept as a single chunk (cameras list, port registry, VLANs). Larger documents are split by Markdown headers, then recursively by tokens (`separators` puts `"\n```"` first to protect code blocks).
+- **DOCX → Markdown via Docling** — extracts text, tables, and **screenshots**. Images are saved to storage and reinserted into Markdown as `![Image](url)`. LLM is instructed to keep them **inline** in its response at the same positions.
+- **Image storage abstraction** — `ImageStorage` interface: `LocalImageStorage` (files under `static/images/`, served by FastAPI) + `S3ImageStorage` stub. Backend switch via `IMAGE_STORAGE_BACKEND=local|s3`.
+- **LLM via llama.cpp** — OpenAI-compatible `/v1` endpoint from `llama-server` (hipBLAS on ROCm). Model: **T-lite-it-2.1-GGUF**.
+- **Universal tool-check** — routing by *domain match* against tool descriptions. Supports multiple `tool_calls` in a single turn, mixed questions (tool + RAG), and clarification questions when the domain is ambiguous.
+- **Tool-calling** — `check_mail_logs`, `check_gateway_status`, `get_exchange_mailbox_info`, `get_wifi_overview`. Each tool's description declares `ОБЛАСТЬ` (domain) and `КОГДА ВЫЗЫВАТЬ` (triggers); no domain enumeration in the system prompt.
+- **Multi-collection routing** — query embedding → cosine to collection centroids → `pick_collections(top_k=2, min_margin=0.1)`.
+- **Per-collection threshold** — relative threshold `max_score × 0.3` inside each collection, so secondary sources don't lose to the leader on compound questions.
+- **Broad-intent handling** — queries like "all cameras", "full list", "enumerate" get a lowered noise floor (`BROAD_INTENT_MIN_SIGNAL=0.005`) and pull the entire source document via `chunk_index` ordering.
+- **Follow-up detection** — short pronoun-type queries stay on the previously used collection.
+- **Context assembly in tool-flow** — RAG context is appended **after** `ToolMessage` with an explicit instruction to answer *all* parts of the question; router LLM's `content` is discarded (only `tool_calls` are kept).
+- **Token-aware context** — history truncation, message summary, deterministic score ordering, `source`-aware fallback. `MAX_CONTEXT_TOKENS=11400`, `RESERVED_FOR_COMPLETION=2048`.
+- **Three modes** — `rag` (strict context-only), `hybrid` (`[Контекст] > ToolMessage > memory`), `llm_only` (general knowledge, no internal data).
+- **Streaming via SSE** — `/ask/sse` yields tokens as they are generated; `/ask/stream` for NDJSON.
+- **Redis cache** — chat history (TTL 1–7 days) + query embeddings (TTL 24 h) + router state.
+- **Two-tier LLM rate limiter** — concurrent stream limit with queue + sliding-window per-user.
 - **AMD ROCm / gfx906** — tested on MI50 / MI60 (16–32 GB).
 
 ---
@@ -41,48 +48,53 @@ Enterprise-grade RAG system for the IT support knowledge base: CCTV cameras, ser
                     ▼                           ▼                            ▼
            ┌──────────────────┐        ┌──────────────────┐        ┌──────────────────┐
            │CollectionManager │        │  MilvusManager   │        │ LocalEmbeddings  │
-           │  (routing +      │        │  (hybrid_search  │        │  (FRIDA via      │
-           │   expansion +    │        │   + reranker)    │        │   HTTP :8000)    │
-           │   fallback)      │        └──────────────────┘        └──────────────────┘
-           └──────────────────┘                │
-                    │                          │
-                    ▼                          ▼
-           ┌──────────────────┐        ┌──────────────────┐
-           │      Redis       │        │  Milvus 2.6.24   │
-           │  (router state,  │        │  (HNSW + BM25,   │
-           │   history,       │        │   N collections) │
-           │   emb cache)     │        └──────────────────┘
-           └──────────────────┘                │
-                                               ▼
-                                     ┌──────────────────┐
-                                     │ bge-reranker-v2- │
-                                     │ m3 @ :8002       │
-                                     │ (sentence-trans- │
-                                     │  formers, GPU1)  │
-                                     └──────────────────┘
+           │  routing +       │        │  triple hybrid   │        │  FRIDA-V2 via    │
+           │  expansion +     │        │  search +        │        │  HTTP :8000      │
+           │  fallback        │        │  optional        │        │  (dense + tokens)│
+           └──────────────────┘        │  reranker        │        └──────────────────┘
+                    │                  └──────────────────┘                │
+                    ▼                           │                           ▼
+           ┌──────────────────┐                 ▼               ┌──────────────────┐
+           │      Redis       │        ┌──────────────────┐     │ FRIDA-V2-2B      │
+           │  router state    │        │ Milvus 2.6.24    │     │ (multimodal,     │
+           │  history         │        │ HNSW + BM25 +    │     │  T5-based)       │
+           │  embedding cache │        │ MAX_SIM_COSINE   │     └──────────────────┘
+           └──────────────────┘        └──────────────────┘
+                                                │
+                                                ▼
+                                      ┌──────────────────┐
+                                      │ bge-reranker-v2- │
+                                      │ m3 @ :8002       │
+                                      │ (optional)       │
+                                      └──────────────────┘
 
-                                     ┌──────────────────┐
-                                     │ vLLM T-lite-     │
-                                     │ it-2.1-AWQ       │
-                                     │ @ :8001          │
-                                     │ + tool-calling   │
-                                     └──────────────────┘
+                                      ┌──────────────────┐
+                                      │ llama.cpp        │
+                                      │ llama-server     │
+                                      │ T-lite-it-2.1-   │
+                                      │ GGUF @ :8001     │
+                                      │ + tool-calling   │
+                                      └──────────────────┘
 ```
 
 ### Request pipeline
 
-1. **Polite check** — "hi", "thanks", etc. are answered without the LLM.
-2. **Parallel**: `retriever` + history from Redis + tool-check routing.
-3. **Tool-check** — the model decides whether a tool is needed (`get_weather`, …). If yes, tools run in parallel, and the final answer is generated with the tool result injected as `ToolMessage`. If no, the branch below is used.
-4. **Router**: query embedding → cosine to collection centroids → `pick_collections(top_k=2, min_margin=0.1)`.
-5. **Parallel hybrid search** in the selected collections (dense + BM25 + reranker).
+1. **Polite check** — "hi", "thanks" → instant reply without LLM.
+2. **Parallel**: `retriever` + history from Redis.
+3. **Tool-check** — router LLM decides if a tool is needed. Outcomes:
+   - **A.** `tool_calls` → `_tool_flow`: tools execute, RAG context is appended **after** `ToolMessage`.
+   - **B.** `content` ending with `?` and `< 300 chars` → clarification shown to user, retrieval cancelled, no RAG.
+   - **C.** Empty or non-clarification `content` → `_rag_flow` (no "draft" from router).
+4. **Router**: query dense embedding → cosine to collection centroids → `pick_collections(top_k=2, min_margin=0.1)`.
+5. **Parallel triple hybrid search** in selected collections: dense + BM25 + MaxSim (when `query_tokens` available). Optional external reranker.
 6. **Per-collection threshold**: `max(local_max × 0.3, 0.03)` inside each collection.
 7. **Merge + dedup by hash + per-source cap = 2**.
-8. **Small-to-big expansion** — for broad intent or high-scoring top chunk, pull all chunks of that source from the collection.
-9. **Fallback**: if `docs < max(2, N_collections)` — scan the remaining collections.
-10. **Build context**: trim history by `MAX_HISTORY_TOKENS`, group by `source`, order by score, truncate by `MAX_CONTEXT_TOKENS`.
-11. **LLM streaming** through `ChatOpenAI.astream(messages)`.
-12. **Save history** to Redis.
+8. **Small-to-big expansion** — for broad intent or high-scoring top chunk, pull all chunks of that source from the collection (`chunk_index` order).
+9. **Fallback**: if `docs < max(2, N_collections)` — scan remaining collections.
+10. **Context assembly** — build `[Контекст]` from documents, inline images preserved (`![Image](url)`).
+11. **LLM streaming** through `ChatOpenAI.astream(messages)` → llama.cpp `/v1/chat/completions`.
+12. **Attachments** — if LLM dropped image URLs from its answer, `attachments` event is yielded as fallback (with filter `url in full`).
+13. **Save history** to Redis.
 
 ---
 
@@ -90,14 +102,16 @@ Enterprise-grade RAG system for the IT support knowledge base: CCTV cameras, ser
 
 | Component | Technology | Role |
 |---|---|---|
-| **LLM** | [T-lite-it-2.1-AWQ-4bit](https://huggingface.co/t-tech/T-lite-it-2.1) via vLLM `unverbraucht/vllm-gfx906:0.32.0-rocm-7.14` | Answer generation + tool-calling (`hermes` parser) |
-| **Embeddings** | [FRIDA](https://huggingface.co/ai-forever/FRIDA) (`T5EncoderModel`) | Document & query vectorization |
-| **Reranker** | [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) via `sentence-transformers` | Cross-encoder re-ranking |
-| **Vector DB** | Milvus 2.6.24 | HNSW (dense) + BM25 (sparse) |
+| **LLM** | [T-lite-it-2.1-GGUF](https://huggingface.co/t-tech/T-lite-it-2.1) via `llama-server` (llama.cpp + hipBLAS) | Answer generation + tool-calling |
+| **Embeddings** | [FRIDA-Embeddings-V2-2B](https://huggingface.co/ai-forever) | Dense (2048, Matryoshka) + per-token multivectors (128) + multimodal (text + images) |
+| **Reranker** | [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) via `sentence-transformers` (optional) | Cross-encoder re-ranking; disabled when `RERANKER_BASE_URL` empty |
+| **Vector DB** | Milvus 2.6.24 | HNSW (dense) + BM25 (sparse) + `ARRAY<STRUCT>` (MaxSim) |
 | **Cache / History** | Redis 7 | Router state, chat history, embedding cache |
 | **API** | FastAPI + `sse-starlette` | `/ask/sse`, `/ask/stream`, `/health`, `/index` |
-| **UI** | Gradio | Chat interface |
-| **PDF parsing** | [Docling](https://github.com/DS4SD/docling) | Structured extraction + tables |
+| **UI** | Gradio | Chat interface with inline image rendering |
+| **DOCX parsing** | [Docling](https://github.com/DS4SD/docling) | Text + tables + image extraction, saved as separate PNG |
+| **PDF parsing** | `PyPDF2` (text-only) | Legacy path; see *Known limitations* |
+| **Image storage** | Local filesystem (`static/images/`) | Served by FastAPI; abstracted for future S3 |
 | **GPU** | AMD Instinct MI50 (gfx906) | 2× cards: LLM on GPU0, embed/rerank on GPU1 |
 | **Orchestration** | Docker Compose | 8 containers |
 | **CI/CD** | GitHub Actions → Harbor | Tag-based image builds |
@@ -110,7 +124,7 @@ Enterprise-grade RAG system for the IT support knowledge base: CCTV cameras, ser
 
 - Docker 24+ and Docker Compose v2
 - AMD GPU with ROCm 6.3+ (for GPU-accelerated LLM / embeddings / reranker)
-- ≥ 64 GB RAM, ≥ 60 GB disk for models (LLM ≈ 4.5 GB AWQ + FRIDA + reranker + images)
+- ≥ 64 GB RAM, ≥ 60 GB disk for models
 - Milvus dependencies: `etcd`, `minio`
 
 ### 1. Clone
@@ -124,13 +138,13 @@ cd ai-assistant
 
 ```bash
 mkdir -p /storage/models
-# LLM (~4.5 GB in AWQ-4bit)
-huggingface-cli download t-tech/T-lite-it-2.1-AWQ-4bits \
-  --local-dir /storage/models/pimenovdv/T-lite-it-2.1-AWQ-4bits
-# Embeddings
-huggingface-cli download ai-forever/FRIDA \
-  --local-dir /storage/models/FRIDA
-# Reranker
+# LLM (~5 GB in Q4_K_M GGUF)
+huggingface-cli download t-tech/T-lite-it-2.1-GGUF \
+  --local-dir /storage/models/t-tech/T-lite-it-2.1-GGUF
+# Embeddings (FRIDA V2 — multimodal, ~5 GB)
+huggingface-cli download ai-forever/FRIDA-Embeddings-V2-2B \
+  --local-dir /storage/models/ai-forever/FRIDA-Embeddings-V2-2B
+# Reranker (optional)
 huggingface-cli download BAAI/bge-reranker-v2-m3 \
   --local-dir /storage/models/bge-reranker-v2-m3
 ```
@@ -145,27 +159,35 @@ REDIS_PORT=6379
 # Milvus
 MILVUS_URI=http://YOUR_HOST_IP:19530
 
-# LLM
-LLM_NAME=T-lite-it-2.1-AWQ
-LLM_MODEL_PATH=/models/pimenovdv/T-lite-it-2.1-AWQ-4bits
+# LLM (llama.cpp)
+LLM_NAME=T-lite-it-2.1
+LLM_MODEL_PATH=/models/t-tech/T-lite-it-2.1-GGUF
+LLM_MODEL_TOKENIZER_PATH=/models/t-tech/T-lite-it-2.1-tokenizer
 LLM_BASE_URL=http://YOUR_HOST_IP:8001/v1
 
-# Embeddings
-EMBEDDING_NAME=ai-forever/FRIDA
+# Embeddings (FRIDA V2)
+EMBEDDING_NAME=ai-forever/FRIDA-Embeddings-V2-2B
 EMBEDDING_BASE_URL=http://YOUR_HOST_IP:8000/v1
+EMBEDDING_MODEL_PATH=/models/ai-forever/FRIDA-Embeddings-V2-2B
 
-# Reranker
+# Reranker (optional — leave empty to use native RRFRanker)
 RERANKER_BASE_URL=http://YOUR_HOST_IP:8002
 
-# JWT (for /merge-session, /index)
-JWT_SECRET=change_me
-JWT_ALGO=HS256
+# Image storage (local by default)
+IMAGE_STORAGE_BACKEND=local
+STATIC_IMAGES_DIR=static/images
+STATIC_IMAGES_URL_PREFIX=/static/images
+# STATIC_IMAGES_BASE_URL=http://YOUR_HOST_IP:8008   # for Gradio on another port
 
 # Mode: rag | hybrid | llm_only
 MODE=hybrid
+
+# JWT
+JWT_SECRET=change_me
+JWT_ALGO=HS256
 ```
 
-> The `*_BASE_URL` values currently live in `config/rag_config.py` and are **not** read from env. Set your host IP there, or override the fields in a subclass. This will be moved to env in the next iteration.
+> Embeddings/LLM/reranker URLs are read from `RAGConfig` (some from env, some hardcoded in `rag_config.py` — see *Known limitations*).
 
 ### 4. Launch
 
@@ -174,15 +196,15 @@ docker compose -f docker-compose-frida.yaml up -d
 docker compose -f docker-compose-frida.yaml logs -f rag-api
 ```
 
-Services after startup:
+Services:
 
 | Service | URL |
 |---|---|
 | RAG API | http://localhost:8008/docs |
 | Gradio UI | http://localhost:7860 |
-| Embeddings (FRIDA) | http://localhost:8000 |
+| Embeddings (FRIDA V2) | http://localhost:8000 |
 | Reranker | http://localhost:8002 |
-| LLM (vLLM) | http://localhost:8001 |
+| LLM (llama.cpp) | http://localhost:8001 |
 | Milvus | http://localhost:19530 |
 
 ### 5. Index documents
@@ -203,8 +225,11 @@ scraped_data/
 │   └── nvr-servers.md
 └── it_runbooks_and_reglaments/
     ├── vlan-registry.md
+    ├── outlook-setup.docx      ← DOCX + screenshots supported
     └── policy.md
 ```
+
+**Supported formats**: `.md`, `.txt`, `.pdf` (text-only), `.docx` (Docling: text + tables + embedded images).
 
 ### 6. Smoke test
 
@@ -250,38 +275,23 @@ Indexes every subfolder of `DATA_DIR` as a separate Milvus collection.
 
 SSE streaming. Requires JWT. `session_id = user_id` (history is bound to the user).
 
-```bash
-curl -N "http://localhost:8008/ask/sse?question=which+camera+server" \
-  -H "Authorization: Bearer <jwt>"
-```
+Event types:
 
-Event stream:
-
-```
-event: token
-data: {"type": "status", "text": "🔍 Looking up information...\n"}
-
-event: token
-data: {"type": "response", "text": "ACTi NVR 3.0 server, IP 172.30.4.135."}
-
-event: done
-data: 
-```
-
-`type` values: `status` | `response` | `info` | `error`.
+| `type` | Payload | When |
+|---|---|---|
+| `status` | `text` | "🔍 Ищу информацию...", "🛠️ Выполняю внешний запрос..." |
+| `response` | `text` | Streaming chunk of the answer |
+| `attachments` | `items: [{url, title, source}]` | Fallback for images LLM dropped from its answer |
+| `info` | `text` | "Информация не найдена" (rag mode) |
+| `error` | `text` | Generation error |
 
 ### `POST /ask/stream`
 
-NDJSON streaming for clients without SSE. Same JWT requirement.
+NDJSON streaming for clients without SSE.
 
 ### `POST /merge-session`
 
 Moves chat history from an anonymous session into an authenticated one after login.
-
-```bash
-curl -X POST "http://localhost:8008/merge-session?old_session_id=anon_abc" \
-  -H "Authorization: Bearer <jwt>"
-```
 
 ---
 
@@ -289,40 +299,81 @@ curl -X POST "http://localhost:8008/merge-session?old_session_id=anon_abc" \
 
 All parameters live in `config/rag_config.py` and are overridable via `.env` (where marked).
 
+### Retrieval / routing
+
 | Parameter | Default | Description |
 |---|---|---|
 | `ROUTER_MIN_MARGIN` | `0.1` | Min gap between top-1 and top-2 collection to include the second |
 | `COLLECTION_THRESHOLD_RATIO` | `0.3` | Relative threshold inside a collection: `max_score × ratio` |
 | `COLLECTION_MIN_ABSOLUTE` | `0.03` | Absolute floor to drop noisy collections |
+| `BROAD_INTENT_MIN_SIGNAL` | `0.005` | Noise floor for broad-intent queries (composite cross-encoder scores are lower) |
 | `PER_SOURCE_CAP` | `2` | Max chunks per file in the final context |
-| `K` | `7` | Documents to keep after reranker |
+| `K` | `6` | Documents to keep after reranker |
 | `FETCH_K` | `20` | Candidates Milvus returns before reranker |
-| `CHUNK_SIZE` | `500` | Chunk size (chars) |
-| `CHUNK_OVERLAP` | `100` | Chunk overlap |
-| `MAX_CONTEXT_TOKENS` | `5120` | LLM context budget |
-| `MAX_HISTORY_TOKENS` | `1024` | History budget for the RAG branch |
-| `MAX_TOOL_HISTORY_TOKENS` | `2048` | History budget for tool-check |
-| `LLM_MAX_CONCURRENT` | `2` | Max concurrent LLM streams |
-| `LLM_MAX_QUEUE_WAIT` | `30` | Max seconds a request waits for a free slot |
-| `LLM_MAX_PER_USER_PER_MIN` | `10` | Per-user sliding window (0 disables) |
 | `EXPANSION_MODE` | `smart` | `off` / `always` / `smart` (broad-intent aware) |
 | `EXPANSION_THRESHOLD` | `0.6` | Top-score threshold to expand a source |
 | `MAX_EXPANDED_SOURCES` | `2` | Cap on sources to expand |
-| `MAX_CHUNKS_PER_SOURCE` | `20` | Safety cap when pulling a source |
+| `MAX_CHUNKS_PER_SOURCE` | `15` | Safety cap when pulling a source |
 | `EXPANSION_SKIP_MAX_MATCHED` | `1` | Skip expansion if matched chunks ≤ N |
 | `EXPANSION_SKIP_SCORE` | `0.9` | and top-score ≥ this (narrow, confident query) |
-| `HYBRID_SEARCH_SCORE_THRESHOLD` | `0.3` | Threshold for single-collection path |
+
+### Chunking (token-based, FRIDA-V2)
+
+| Parameter | Default | Description |
+|---|---|---|
+| `EMBEDDING_MAX_CHUNK_TOKENS` | `500` | Chunk size **in FRIDA tokens** |
+| `EMBEDDING_CHUNK_OVERLAP_TOKENS` | `80` | Overlap in tokens |
+| `WHOLE_DOC_MAX_TOKENS` | `1500` | Documents below this are kept as one chunk |
+| `BM25_BODY_LIMIT` | `1500` | BM25 body length cap (tokens) — must cover `WHOLE_DOC` |
+| `EMBEDDING_MODEL_PATH` | `/models/.../FRIDA-Embeddings-V2-2B` | Path for tokenizer (fallback to `tiktoken` + ×0.75 for Russian) |
+
+### Embedding / Milvus
+
+| Parameter | Default | Description |
+|---|---|---|
+| `EMBEDDING_DENSE_DIM` | `2048` | Matryoshka truncation: 2048 / 1024 / 512 |
+| `EMBEDDING_TOKEN_DIM` | `128` | Per-token multivector dimension |
+| `EMBEDDING_MAX_TOKENS_PER_CHUNK` | `256` | Max capacity of `token_vectors` in schema |
+| `RECREATE_COLLECTION` | `True` | Drop + recreate on index (set `False` on prod) |
+| `DROP_ALL_COLLECTIONS` | `True` | Full wipe on startup (set `False` on prod) |
+
+### LLM / context
+
+| Parameter | Default | Description |
+|---|---|---|
+| `LLM_MAX_TOKEN` | `2048` | Max tokens generated by LLM |
+| `LLM_TEMPERATURE` | `0.2` | Low temp for factual answers |
+| `LLM_MAX_CONCURRENT` | `2` | Max concurrent LLM streams |
+| `LLM_MAX_QUEUE_WAIT` | `30` | Max seconds a request waits for a free slot |
+| `LLM_MAX_PER_USER_PER_MIN` | `10` | Per-user sliding window (0 disables) |
+| `MAX_CONTEXT_TOKENS` | `11400` | Total LLM context budget |
+| `MAX_HISTORY_TOKENS` | `4000` | History budget for the RAG branch |
+| `MAX_TOOL_HISTORY_TOKENS` | `3500` | History budget for tool-check |
+| `RESERVED_FOR_COMPLETION` | `2048` | Reserve for LLM completion (≥ `LLM_MAX_TOKEN`) |
+| `MAX_QUESTION_TOKENS` | `2000` | Question token cap |
+
+### Image storage
+
+| Parameter | Default | Description |
+|---|---|---|
+| `IMAGE_STORAGE_BACKEND` | `local` | `local` / `s3` (S3 stub — NotImplementedError) |
+| `STATIC_IMAGES_DIR` | `static/images` | Local directory for extracted images |
+| `STATIC_IMAGES_URL_PREFIX` | `/static/images` | URL prefix served by FastAPI |
+| `STATIC_IMAGES_BASE_URL` | `""` | Prefix for Gradio when it's on a different port |
 
 ### Tuning recipes
 
 - **More context, less noise**: `PER_SOURCE_CAP=1`, `COLLECTION_THRESHOLD_RATIO=0.4`
 - **Compound questions** (cameras + servers): `ROUTER_MIN_MARGIN=0.15`, `PER_SOURCE_CAP=3`
 - **Speed**: `FETCH_K=10`, `K=5`, `EXPANSION_MODE=off`
-- **Broad "list everything" queries**: `EXPANSION_MODE=always`
+- **Broad "list everything"**: `EXPANSION_MODE=always`
+- **Disable reranker**: `RERANKER_BASE_URL=` (empty) → falls back to `RRFRanker(k=60)`
 
 ---
 
 ## 📝 Document format
+
+### Markdown
 
 Every `.md` document should start with:
 
@@ -333,41 +384,27 @@ Every `.md` document should start with:
 Short 2–3 line summary: key facts, IPs, links to related docs.
 
 ## Section 1
-...body up to 500 chars...
+...body up to ~500 tokens...
 
 ## Section 2
 ...
 ```
 
-### Rules
-
 | Element | How to write | Why |
 |---|---|---|
 | `# H1` | One per document | Becomes `title` for every chunk |
-| `<!-- bm25: ... -->` | 15–25 synonyms, key phrases, IPs | Enriches BM25 in every chunk; stripped from body |
-| Intro paragraph | 3–5 key facts (not "this doc describes…") | Answers overview questions |
+| `<!-- bm25: ... -->` | 15–25 synonyms, key phrases, IPs | Enriches BM25; stripped from body |
+| Intro paragraph | 3–5 key facts | Answers overview questions |
 | `## H2` | One logical unit (floor, service, VLAN) | Becomes one chunk |
-| `### H3` | Only if the H2 body exceeds 500 chars | Otherwise keep it in H2 |
-| Body | Up to 500 chars, `- **key** — value` | Avoids recursive splitting |
+| Body | Prefer `- **key** — value` | Avoids recursive splitting |
 
-**Bad** (meta sections, duplications):
+### DOCX with images
 
-```markdown
-## FAQ
-### "Where is the server?"
-The server is at 172.30.4.135.
-```
+`.docx` files are converted via **Docling**: text + tables → Markdown, embedded images → saved as separate PNGs and reinserted into Markdown as `![Image](url)`.
 
-**Good** (summary in H1 intro):
+Images are stored under `static/images/<collection>/<doc>/<hash>_<name>.png` and served at `/static/images/...`.
 
-```markdown
-# CCTV servers
-<!-- bm25: server nvr acti naomi 172.30.4.135 172.30.4.136 archive -->
-
-- **Main NVR server:** 172.30.4.135 (ACTi NVR 3.0, RAID)
-- **Archive server:** 172.30.4.136
-- **Control panel:** http://naomi.example.com
-```
+LLM is instructed to **preserve `![Image](url)`** in its response at the same relative position. If the model drops them, `attachments` event provides fallback URLs.
 
 ---
 
@@ -376,57 +413,60 @@ The server is at 172.30.4.135.
 ```
 .
 ├── api/
-│   └── app.py                        # FastAPI: /ask/sse, /index, /health
+│   └── app.py                        # FastAPI: /ask/sse, /index, /health, mount /static
 ├── config/
 │   └── rag_config.py                 # All parameters via env
 ├── core/
-│   ├── rag_core.py                   # RAGCore — thin facade over components
+│   ├── rag_core.py                   # RAGCore — thin facade
 │   │
-│   ├── orchestration/                # Decision layer: routing, prompts, answers
-│   │   ├── answer_generator.py       # Streaming: tool-flow + RAG-flow branches
+│   ├── orchestration/
+│   │   ├── answer_generator.py       # Streaming: tool-flow + RAG-flow, attachments
 │   │   ├── collection_manager.py     # Multi-collection routing + expansion + fallback
-│   │   ├── tools_runner.py                 # Streaming tool-loop
-│   │   ├── prompt_builder.py         # Context assembly + token-aware history truncation
+│   │   ├── prompt_builder.py         # Context assembly + token-aware truncation
 │   │   └── prompt_diagnostics.py     # Prompt token distribution + debug dumps
 │   │
-│   ├── models/                       # Everything that talks to LLM / embeddings
-│   │   ├── model_provider.py         # Lazy LLM / embeddings / tool_check_llm + close
-│   │   ├── local_embeddings.py       # FRIDA via httpx
+│   ├── models/
+│   │   ├── model_provider.py         # Lazy LLM / embeddings / tool_check_llm
+│   │   ├── local_embeddings.py       # FRIDA V2 via httpx (dense + tokens + multimodal)
 │   │   └── rate_limiter.py           # Two-tier LLM limiter
 │   │
-│   ├── storage/                      # Persistence: Milvus + Redis
-│   │   ├── milvus_manager.py         # Hybrid search + reranker
+│   ├── storage/
+│   │   ├── milvus_manager.py         # Triple hybrid search + optional reranker
+│   │   ├── image_storage.py          # ImageStorage ABC + Local + S3 stub
 │   │   ├── chat_history.py           # RedisChatHistory
 │   │   └── embedding_cache.py        # RedisEmbeddingCache
 │   │
-│   ├── ingestion/                    # Documents → chunks → vectors
-│   │   ├── document_loader.py                 # MD/TXT loader
-│   │   ├── document_converter.py              # PDF → Markdown (Docling)
-│   │   ├── splitter.py               # Markdown splitter with bm25 enrichment
-│   │   └── document_indexer.py                # load + split + embed + insert into Milvus
+│   ├── ingestion/
+│   │   ├── document_loader.py        # MD/TXT/DOCX loader (Docling), images
+│   │   ├── document_converter.py     # Docling wrapper
+│   │   ├── splitter.py               # Token-aware Markdown splitter (FRIDA tokens)
+│   │   └── document_indexer.py       # load + split + embed + insert into Milvus
 │   │
-│   ├── tools/                        # Tool-calling
+│   ├── tools/
 │   │   ├── registry.py               # ALL_TOOLS / TOOL_REGISTRY
 │   │   ├── executor.py               # Tool execution + tool-flow validation
-│   │   ├── weather_tool.py           # get_weather (wttr.in)
-│   │   └── kb_tool.py                # search_knowledge_base
+│   │   ├── mail_audit_tool/          # check_mail_logs (SSH + journalctl)
+│   │   ├── gateway_tool/             # check_gateway_status (postfix/rspamd/redis)
+│   │   ├── exchange_tool/            # get_exchange_mailbox_info (Exchange + AD)
+│   │   └── wifi_tool/                # get_wifi_overview (Cisco WLC)
 │   │
-│   └── common/                       # Cross-cutting utilities
-│       ├── settings.py               # get_config() — cached RAGConfig singleton
-│       ├── text.py                   # count_tokens, hash_text, BM25/markdown utils
+│   └── common/
+│       ├── settings.py               # get_config() — cached RAGConfig
+│       ├── text.py                   # count_tokens, count_embed_tokens, hash_text, BM25/markdown
 │       ├── auth.py                   # JWT / get_current_user
-│       ├── context.py                # ContextVar for session_id
 │       ├── polite_detector.py        # Regex "thanks / hi" detector
-│       ├── tools_parser.py           # Robust JSON tool-call parser
 │       └── eval.py                   # Streaming keyword coverage eval
 │
 ├── ui/
-│   └── app.py                        # Gradio UI
+│   └── app.py                        # Gradio UI (inline images + attachments fallback)
 ├── docker/
 │   ├── Dockerfile                    # RAG API
-│   ├── Dockerfile.rag-gradio         # UI
-│   ├── Dockerfile.frida-embed        # FRIDA server
-│   └── Dockerfile.reranker           # bge-reranker server
+│   ├── Dockerfile.rag-gradio         # Gradio UI
+│   ├── Dockerfile.frida-embed        # FRIDA V2 server
+│   ├── Dockerfile.reranker           # bge-reranker server
+│   └── Dockerfile.llama-cpp          # llama-server (hipBLAS) for T-lite-it-2.1-GGUF
+├── static/
+│   └── images/                       # Extracted screenshots from DOCX/PDF
 ├── scraped_data/                     # Documents per collection
 ├── docker-compose-frida.yaml
 └── .env.example
@@ -434,24 +474,53 @@ The server is at 172.30.4.135.
 
 ### Layer dependencies
 
-Strictly one direction — the facade on top, everything else below:
-
 ```
 rag_core.py  →  orchestration  →  { models, storage, ingestion, tools, common }
                                           ↓
                                        common
 ```
 
-- `orchestration/` makes decisions (which prompt, which source, which tool). Changes most often.
-- `models/` is the only layer that opens httpx connections to vLLM / FRIDA.
-- `storage/` is the only layer that talks to Milvus and Redis.
-- `ingestion/` runs offline via `/index` — independent lifecycle from the online path.
-- `tools/` is a self-contained plugin surface — adding a tool touches only this folder.
-- `common/` is stateless helpers; no domain logic lives here.
+- `orchestration/` makes decisions (prompt, source, tool).
+- `models/` is the only layer that opens HTTP to LLM / FRIDA.
+- `storage/` is the only layer that talks to Milvus, Redis, image storage.
+- `ingestion/` runs offline via `/index`.
+- `tools/` is a self-contained plugin surface.
+- `common/` is stateless helpers.
 
 ---
 
 ## 🔧 Deployment
+
+### Dockerfile for llama.cpp (hipBLAS)
+
+```dockerfile
+FROM rocm/dev-ubuntu-22.04:6.3-complete
+
+RUN apt-get update && apt-get install -y \
+    git cmake build-essential wget libuv1-dev python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+RUN git clone https://github.com/ggerganov/llama.cpp.git
+WORKDIR /app/llama.cpp
+
+RUN mkdir build && cd build && \
+    cmake .. \
+      -DLLAMA_HIPBLAS=ON \
+      -DLLAMA_CUDA=OFF \
+      -DLLAMA_ACCELERATE=OFF \
+      -DLLAMA_CURL=OFF \
+      -DLLAMA_BUILD_SERVER=ON \
+      -DCMAKE_BUILD_TYPE=Release && \
+    make -j$(nproc)
+
+EXPOSE 8001
+
+CMD ["./build/bin/llama-server", \
+     "-m", "/models/model.gguf", \
+     "--host", "0.0.0.0", "--port", "8001", \
+     "--ctx-size", "4096", "--n-gpu-layers", "40"]
+```
 
 ### CI/CD
 
@@ -459,16 +528,10 @@ GitHub Actions builds and pushes images to Harbor on `v*` tags:
 
 - `ai-assistant/rag` — main API + UI
 - `ai-assistant/reranker` — reranker service
+- `ai-assistant/llama-cpp` — llama-server image
 
 ```bash
 git tag v1.2.0 && git push origin v1.2.0
-```
-
-### Update on the server
-
-```bash
-docker compose -f docker-compose-frida.yaml pull
-docker compose -f docker-compose-frida.yaml up -d --force-recreate
 ```
 
 ### Full re-index
@@ -476,19 +539,21 @@ docker compose -f docker-compose-frida.yaml up -d --force-recreate
 ```bash
 # Wipes all collections and Redis router state
 DROP_ALL_COLLECTIONS=true docker compose -f docker-compose-frida.yaml up -d --force-recreate rag-api
-# After it's done, set the flag back to false
+# After it's done, set the flag back to false in .env
 ```
 
 ---
 
 ## ⚠️ Known limitations
 
-1. **Reranker runs via `sentence-transformers`, not vLLM** — vLLM on ROCm returns identical scores (`0.00065`) for every pair due to a bug in the pooling layer. Workaround: separate service on `sentence-transformers` + GPU1.
-2. **Tokenizer path** — `/models/pimenovdv/T-lite-it-2.1-AWQ-4bits` must contain a HF tokenizer; otherwise `tiktoken` with ×0.75 calibration for Russian is used. Set `LLM_MODEL_PATH` in docker-compose for accurate counting.
-3. **BM25 query is passed without stopword removal** — indexing is done with stopwords, query without → recall degrades. Recommend passing `query_text` as-is (current behaviour).
-4. **PDF documents** — `PyPDF2` produces flat text without tables. For quality indexing use Docling (`core/ingestion/document_converter.py`) and cache `.md` files next to `.pdf`.
-5. **`*_BASE_URL` values are not read from env** — they are hardcoded in `config/rag_config.py`. Set your host IP there, or override in a subclass.
-6. **Tool registry is currently minimal** — only `get_weather` is active. `search_knowledge_base` is commented out in `core/tools/registry.py` while KB tools are consolidated.
+1. **PDF is text-only** — `PyPDF2` produces flat text without tables. For PDF with tables/images, convert to `.docx` or `.md` first; or extend `document_loader.py` to use Docling for PDF too (it's already configured in `document_converter.py`).
+2. **Tokenizer fallback** — if `EMBEDDING_MODEL_PATH` / `LLM_MODEL_TOKENIZER_PATH` don't point to a directory with `tokenizer.json`, `tiktoken` is used with ×0.75 calibration for Russian. Token counts will be approximate (~10% off). Fix: ensure `tokenizer.json` exists in the model folder.
+3. **`*_BASE_URL` are partially hardcoded** — some URLs live in `config/rag_config.py` and are not read from env. Override via env (where marked) or subclass.
+4. **S3 image storage is a stub** — `S3ImageStorage` raises `NotImplementedError`. When the system needs multi-instance deployment, implement it (~20 lines with boto3).
+5. **Reranker is optional but recommended** — without external reranker, Milvus uses `RRFRanker(k=60)` which merges dense + BM25 + MaxSim scores. For most queries this is enough; cross-encoder improves quality on ambiguous queries.
+6. **Tool registry is intentionally minimal** — 4 tools active (`check_mail_logs`, `check_gateway_status`, `get_exchange_mailbox_info`, `get_wifi_overview`). Adding a new tool requires only its description in `registry.py` — universal tool-check prompt picks it up automatically.
+7. **Router LLM content is stripped** — if tool-check produces non-empty `content` with `tool_calls`, it's discarded (only `tool_calls` kept). Prevents "draft" content from polluting the RAG prompt.
+8. **Clarification flow** — tool-check may return a `content` ending with `?` (short) for ambiguous domains/subjects. Currently shown to user; follow-up Q&A continues via history. Not implemented: automatic re-run after user replies (would need explicit "continue" state).
 
 ---
 
@@ -502,19 +567,11 @@ curl -N "http://localhost:8008/ask/sse?question=show+all+cameras+on+the+first+fl
 # Health
 curl http://localhost:8008/health
 
-# Reranker directly
-curl -X POST http://localhost:8002/v1/rerank \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "2nd floor cameras",
-    "documents": [
-      "Second-floor cameras: IP 172.20.58.11",
-      "Basement cameras: IP 172.20.58.14"
-    ]
-  }'
+# Check chunk token distribution (during indexing)
+# In logs, look for:
+#   "Коллекция cameras: chunks=1, avg_tokens=433.0, min_tokens=433, max_tokens=433"
+#   "split_by_headers: 1 документов → 1 чанков (avg_tokens=433.0, max_tokens=433)"
 ```
-
-Expected reranker output: `0.98` for the relevant document, `0.13` for the irrelevant one.
 
 ---
 
@@ -525,13 +582,12 @@ Measured on MI50 (32 GB):
 | Stage | Time |
 |---|---|
 | Router | ~5–10 ms |
-| Hybrid search (1 collection) | ~100–200 ms |
-| Reranker (30 pairs) | ~140 ms (fp16) |
-| Reranker (2 pairs) | ~70 ms |
+| Hybrid search (dense + BM25 + MaxSim, 1 collection) | ~150–300 ms |
+| Reranker (30 pairs, fp16) | ~140 ms |
 | Context build | ~5 ms |
 | First LLM token | ~500–700 ms |
 | Full RAG answer (~150 tokens) | ~2.5 s |
-| Full compound answer (2 collections) | ~3.5 s |
+| Full compound answer (2 collections, tool + RAG) | ~3.5–5 s |
 
 ---
 
@@ -540,9 +596,9 @@ Measured on MI50 (32 GB):
 Contributions are welcome. Please open an issue or a pull request on GitHub. For significant changes, discuss the design first.
 
 1. Fork the repo
-2. Create a feature branch (`git checkout -b feature/my-feature`)
-3. Commit your changes (`git commit -am 'Add my feature'`)
-4. Push to the branch (`git push origin feature/my-feature`)
+2. Create a feature branch
+3. Commit your changes
+4. Push to the branch
 5. Open a Pull Request
 
 ---
@@ -555,10 +611,10 @@ Contributions are welcome. Please open an issue or a pull request on GitHub. For
 
 ## 🙏 Acknowledgements
 
-- [vLLM](https://github.com/vllm-project/vllm) — LLM inference
-- [Milvus](https://milvus.io/) — vector database
+- [llama.cpp](https://github.com/ggerganov/llama.cpp) — LLM inference (hipBLAS on ROCm)
+- [Milvus](https://milvus.io/) — vector database (HNSW + BM25 + MaxSim)
 - [sentence-transformers](https://www.sbert.net/) — reranker
-- [Docling](https://github.com/DS4SD/docling) — PDF parsing
+- [Docling](https://github.com/DS4SD/docling) — DOCX/PDF parsing + image extraction
 - [FlagEmbedding](https://github.com/FlagOpen/FlagEmbedding) — `bge-reranker-v2-m3`
 - [t-tech](https://huggingface.co/t-tech) — LLM T-lite-it-2.1
-- [SberDevices](https://huggingface.co/ai-forever) — FRIDA embeddings
+  - [SberDevices](https://huggingface.co/ai-forever) — FRIDA-Embeddings-V2-2B

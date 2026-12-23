@@ -36,6 +36,7 @@ import numpy as np
 from langchain_core.documents import Document
 
 from config.rag_config import RAGConfig
+from core.common.text import parse_image_urls
 from core.models.model_provider import ModelProvider
 from core.storage.milvus_manager import MilvusManager
 from core.ingestion.document_indexer import DocumentIndexer
@@ -159,6 +160,10 @@ class CollectionManager:
             models: ModelProvider,
             load_documents_fn: Callable[[str], List[Document]],
             get_embedding_cached_fn: Callable[[str], Awaitable[Optional[List[float]]]],
+            # опциональный колбэк для токен-векторов запроса
+            get_tokens_cached_fn: Optional[
+                Callable[[str], Awaitable[Optional[List[List[float]]]]]
+            ] = None,
     ):
         """
         core — инстанс RAGCore
@@ -174,6 +179,7 @@ class CollectionManager:
         self.models = models
         self._load_documents = load_documents_fn
         self._get_embedding_cached = get_embedding_cached_fn
+        self._get_tokens_cached = get_tokens_cached_fn  # может быть None
         self.router: Optional[CollectionRouter] = None
         # self.collections: dict[str, MilvusManager] = {}  # имена коллекций -> менеджеры Milvus
         self.collections: List[str] = []  # имена коллекций
@@ -186,6 +192,17 @@ class CollectionManager:
             socket_connect_timeout=5,
             socket_timeout=5,
         )
+
+    async def _get_query_tokens(self, query: str) -> Optional[List[List[float]]]:
+        """Токен-векторы запроса для MaxSim. None если колбэк не задан или ошибка."""
+        if self._get_tokens_cached is None:
+            return None
+        try:
+            return await self._get_tokens_cached(query)
+        except Exception as e:
+            logger.warning("Не удалось получить token-векторы для запроса: %s", e)
+            return None
+
 
     def _has_broad_intent(self, query: str) -> bool:
         """
@@ -226,7 +243,7 @@ class CollectionManager:
 
         for name in existing:
             try:
-                await self.milvus.client.drop_collection(name)
+                await self.milvus.drop_collection(name)  # + инвалидация кэша
                 logger.info("Коллекция '%s' удалена", name)
             except Exception as e:
                 logger.exception("Ошибка при удалении коллекции '%s': %s", name, e)
@@ -351,7 +368,7 @@ class CollectionManager:
                     filter=f'source == "{src}"',
                     output_fields=[
                         "text", "title", "source", "hash",
-                        "bm25_text", "chunk_index",
+                        "bm25_text", "chunk_index", "image_url",
                     ],
                     limit=max_chunks_per_source,
                 )
@@ -395,6 +412,7 @@ class CollectionManager:
                         "source": src,
                         "hash": h,
                         "bm25_text": hit.get("bm25_text"),
+                        "image_urls": parse_image_urls(hit.get("image_url", "")),
                         "collection": collection,
                         "score": top_score,
                         "chunk_index": hit.get("chunk_index", 999),  # ★
@@ -426,6 +444,7 @@ class CollectionManager:
             query: str,
             query_dense: List[float],
             collections: List[str],
+            query_tokens: Optional[List[List[float]]] = None,  # НОВОЕ
             threshold_ratio: Optional[float] = None,
             min_absolute: Optional[float] = None,
             per_source_cap: Optional[int] = None,
@@ -463,7 +482,7 @@ class CollectionManager:
         existing: List[str] = []
         for cname in collections:
             try:
-                if await self.milvus.client.has_collection(cname):
+                if await self.milvus.collection_exists(cname):
                     await self.milvus.ensure_collection_loaded(cname)
                     existing.append(cname)
                 else:
@@ -479,6 +498,7 @@ class CollectionManager:
             self.milvus.hybrid_search(
                 query_text=query,
                 query_dense=query_dense,
+                query_tokens=query_tokens,
                 fetch_k=self.config.FETCH_K,
                 top_k=self.config.K,
                 collection_name=cname,
@@ -532,9 +552,9 @@ class CollectionManager:
 
                 # Reranker возвращает крошечные положительные значения (1e-4…1e-5)
                 # для нерелевантных запросов, а не точный 0.0. Порог «> 0» их пропускает.
-                # Используем COLLECTION_MIN_ABSOLUTE как явный noise floor:
+                # Используем BROAD_INTENT_MIN_SIGNAL как явный noise floor:
                 # ниже него reranker говорит «нет совпадений», а не «слабое совпадение».
-                signal_threshold = self.config.COLLECTION_MIN_ABSOLUTE  # 0.03
+                signal_threshold = self.config.BROAD_INTENT_MIN_SIGNAL  # 0.03
 
                 has_any_signal = any(
                     not isinstance(docs, Exception) and docs
@@ -812,18 +832,24 @@ class CollectionManager:
             logger.warning("Не удалось получить эмбеддинг для запроса: %r", query)
             return []
 
+        query_tokens = await self._get_query_tokens(query)
+
         last = await self.load_last_used_collection(conversation_id)
 
         if last and self.is_followup_query(query):
             collections = [last]
             logger.info("Follow-up (conv=%s) — коллекция %s", conversation_id, last)
         else:
-            collections = self.router.pick_collections(query_dense, top_k=2,  min_margin=0.1)
+            collections = self.router.pick_collections(
+                query_dense,
+                top_k=2,
+                min_margin=self.config.ROUTER_MIN_MARGIN,
+            )
             logger.info("Роутер выбрал коллекции: %s", collections)
             if collections:
                 await self.save_last_used_collection(collections[0], session_id=conversation_id)
 
-        merged = await self._search_in_collections(query, query_dense, collections)
+        merged = await self._search_in_collections(query, query_dense, collections, query_tokens=query_tokens)
         logger.info(
             "routed_search: collections=%s, merged=%d", collections, len(merged)
         )
@@ -855,18 +881,24 @@ class CollectionManager:
         if not query_dense:
             return []
 
+        query_tokens = await self._get_query_tokens(query)
+
         last = await self.load_last_used_collection(conversation_id)
 
         if last and self.is_followup_query(query):
             collections = [last]
             logger.info("Follow-up (conv=%s) — коллекция %s", conversation_id, last)
         else:
-            collections = self.router.pick_collections(query_dense, top_k=2,  min_margin=0.1)
+            collections = self.router.pick_collections(
+                query_dense,
+                top_k=2,
+                min_margin=self.config.ROUTER_MIN_MARGIN,
+            )
             logger.info("Роутер выбрал коллекции: %s", collections)
             if collections:
                 await self.save_last_used_collection(collections[0], session_id=conversation_id)
 
-        merged = await self._search_in_collections(query, query_dense, collections)
+        merged = await self._search_in_collections(query, query_dense, collections, query_tokens=query_tokens)
         logger.info("Первичный поиск: collections=%s, docs=%d", collections, len(merged))
 
         if min_relevant is None:
@@ -883,7 +915,9 @@ class CollectionManager:
                     "Fallback: docs=%d < %d → доискиваю в %s",
                     len(merged), min_relevant, remaining,
                 )
-                extra = await self._search_in_collections(query, query_dense, remaining)
+                extra = await self._search_in_collections(
+                    query, query_dense, remaining, query_tokens=query_tokens,
+                )
 
                 # Мержим и дедуплицируем по hash
                 seen = {d.metadata.get("hash") for d in merged if d.metadata.get("hash")}

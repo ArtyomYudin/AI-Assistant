@@ -52,7 +52,10 @@ class AnswerGenerator:
       1) пустой вопрос / вежливая фраза → мгновенный ответ
       2) параллельно: retrieval + история
       3) tool-check
-      4) ветка A (tool) или ветка B (RAG) — независимые корутины
+      4) три исхода tool-check:
+            A) tool_calls → tool-flow (tool + RAG-контекст параллельно)
+            B) content-уточнение ('?' + <300) → прямой ответ, retrieval отменяется
+            C) иначе → rag-flow (без «черновика»)
     """
 
     def __init__(
@@ -121,25 +124,60 @@ class AnswerGenerator:
             question_for_llm, hist, user_id
         )
 
+        # if first_response and getattr(first_response, "tool_calls", None):
+        #     async for chunk in self._tool_flow(
+        #         question, user_id, hist, tool_messages, first_response,
+        #         retrieval_task, start_time,
+        #     ):
+        #         yield chunk
+        # else:
+        #     # tool-check мог сгенерировать текст, но без tool_calls —
+        #     # в этом случае передаём его в RAG как «черновик структуры».
+        #     # Роутер не должен давать фактический ответ (system prompt
+        #     # это запрещает), но если дал — используем только для понимания
+        #     # структуры, не как источник значений (см. _rag_flow).
+        #     preanswer = ""
+        #     if first_response and getattr(first_response, "content", None):
+        #         preanswer = first_response.content.strip()
+        #     async for chunk in self._rag_flow(
+        #         question, user_id, hist, retrieval_task, start_time, preliminary_answer=preanswer,
+        #     ):
+        #         yield chunk
+
+        # ── Ветка A: tool_calls → tool_flow (гибрид: tool + RAG) ────
         if first_response and getattr(first_response, "tool_calls", None):
             async for chunk in self._tool_flow(
-                question, user_id, hist, tool_messages, first_response,
-                retrieval_task, start_time,
+                    question, user_id, hist, tool_messages, first_response,
+                    retrieval_task, start_time,
             ):
                 yield chunk
-        else:
-            # tool-check мог сгенерировать текст, но без tool_calls —
-            # в этом случае передаём его в RAG как «черновик структуры».
-            # Роутер не должен давать фактический ответ (system prompt
-            # это запрещает), но если дал — используем только для понимания
-            # структуры, не как источник значений (см. _rag_flow).
-            preanswer = ""
-            if first_response and getattr(first_response, "content", None):
-                preanswer = first_response.content.strip()
-            async for chunk in self._rag_flow(
-                question, user_id, hist, retrieval_task, start_time, preliminary_answer=preanswer,
-            ):
-                yield chunk
+            return
+
+        # ── Ветка B: уточнение (content c '?' и короткий) ───────────
+        content = (first_response.content or "").strip() if first_response else ""
+        if content and content.endswith("?") and len(content) < 300:
+            logger.info(
+                "[%s] tool-check вернул уточнение: %r",
+                user_id, content[:80],
+            )
+            if not retrieval_task.done():
+                retrieval_task.cancel()
+            yield {"type": "response", "text": content}
+            return
+
+        # ── Ветка C: content есть, но это не уточнение (отказ/шум) ──
+        if content:
+            logger.warning(
+                "[%s] tool-check вернул content без tool_calls и без '?': %r. "
+                "Отброшен, идём в RAG (см. QA_PROMPT_TOOL_CHECK_SYSTEM).",
+                user_id, content[:80],
+            )
+
+        # ── Ветка C (продолжение): обычный RAG-путь ─────────────────
+        async for chunk in self._rag_flow(
+                question, user_id, hist, retrieval_task, start_time,
+        ):
+            yield chunk
 
     # ── Tool-check ───────────────────────────────────────────────
 
@@ -257,7 +295,17 @@ class AnswerGenerator:
 
         yield {"type": "status", "text": "🛠️ Выполняю внешний запрос...\n"}
 
+        if first_response.tool_calls and first_response.content:
+            logger.debug(
+                "[%s] tool-flow: отбрасываю content роутера (%d chars) — служебный разбор",
+                user_id, len(first_response.content),
+            )
+            first_response = AIMessage(
+                content="",
+                tool_calls=first_response.tool_calls,
+            )
         tool_messages.append(first_response)
+        # tool_messages.append(first_response)
 
         # ── Санитизация args для инструментов с email-аргументами ──
         # Модель 8B иногда транслитерирует ('a.павлов@' вместо 'a.pavlov@'),
@@ -357,14 +405,22 @@ class AnswerGenerator:
                     available_override=rag_budget,
                 )
                 if rag_context.strip():
-                    tool_messages.insert(
-                        1,
-                        SystemMessage(content=(
-                            "Дополнительный контекст из внутренних документов "
-                            "(относится к части вопроса про инфраструктуру):\n"
-                            f"{rag_context}"
-                        )),
-                    )
+                    # tool_messages.insert(
+                    #     1,
+                    #     SystemMessage(content=(
+                    #         "Дополнительный контекст из внутренних документов "
+                    #         "(относится к части вопроса про инфраструктуру):\n"
+                    #         f"{rag_context}"
+                    #     )),
+                    # )
+                    tool_messages.append(SystemMessage(content=(
+                        "Контекст из внутренних документов для ответа на часть вопроса, "
+                        "НЕ покрытую инструментами:\n"
+                        f"{rag_context}\n\n"
+                        "★ Ответь на ВСЕ части вопроса: и ту, что покрыта ToolMessage, "
+                        "и ту, что относится к этому контексту. "
+                        "Значения из контекста (IP, модели, расположения) приводи полностью."
+                    )))
                     logger.info(
                         "[%s] tool-flow: RAG-контекст добавлен (%d chars, ~%d tok)",
                         user_id, len(rag_context), count_tokens(rag_context),
@@ -393,6 +449,19 @@ class AnswerGenerator:
         log_prompt_stats(user_id, tool_messages, branch="tool-flow")
         log_full_messages(user_id, tool_messages, branch="tool-flow")
         self.tool_executor.validate_tool_calls(tool_messages, user_id)
+
+        attachments = []
+        seen_urls = set()
+        for d in retrieval_docs:
+            for url in d.metadata.get("image_urls", []) or []:
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                attachments.append({
+                    "url": url,
+                    "title": d.metadata.get("title", ""),
+                    "source": d.metadata.get("source", ""),
+                })
 
         llm_start = time.time()
         full = ""
@@ -445,6 +514,17 @@ class AnswerGenerator:
             logger.exception(f"[{user_id}] ❌ Генерация (tool-flow): {e}")
             yield {"type": "error", "text": "Произошла ошибка при генерации ответа."}
             return
+
+        if attachments:
+            # Уже в ответе (LLM сохранил ![](...) в тексте)? — не дублируем.
+            missing = [a for a in attachments if a.get("url") and a["url"] not in full]
+            if missing:
+                yield {"type": "attachments", "items": missing}
+            else:
+                logger.debug(
+                    "[%s] attachments: все %d URL уже в ответе — fallback не нужен",
+                    user_id, len(attachments),
+                )
 
         if llm_only_reply.strip():
             # generated_tokens — ТОЛЬКО то, что выдала LLM.
@@ -502,7 +582,7 @@ class AnswerGenerator:
         hist: List[BaseMessage],
         retrieval_task: "asyncio.Task[List[Document]]",
         start_time: float,
-        preliminary_answer: str = "",
+        # preliminary_answer: str = "",
     ) -> AsyncIterator[dict]:
         yield {"type": "status", "text": "📚 Ищу документы...\n"}
 
@@ -575,6 +655,20 @@ class AnswerGenerator:
             history_summary=history_summary,
         )
 
+        # Собрать attachments (скриншоты) из retrieval-документов
+        attachments = []
+        seen_urls = set()
+        for d in docs:
+            for url in d.metadata.get("image_urls", []) or []:
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                attachments.append({
+                    "url": url,
+                    "title": d.metadata.get("title", ""),
+                    "source": d.metadata.get("source", ""),
+                })
+
         # Если tool-check сгенерировал осмысленный ответ, но без tool_calls —
         # используем его как «черновик», на который опирается основная LLM.
 
@@ -596,22 +690,23 @@ class AnswerGenerator:
         #         user_id, len(preliminary_answer),
         #     )
 
-        _has_context = bool(context and context.strip())
-        _allow_preliminary = _has_context or self.config.MODE == "llm_only"
 
-        if preliminary_answer and len(preliminary_answer) >= 30:
-            if not _allow_preliminary:
-                logger.warning(
-                    "[%s] rag-flow: preliminary отброшен — retrieval пуст, "
-                    "tool_call роутер не сделал. Вероятная галлюцинация по аналогии.",
-                    user_id,
-                )
-            else:
-                messages.insert(-1, SystemMessage(content=(
-                    "Черновик от роутера (НЕ факты):\n"
-                    f"{preliminary_answer}\n\n"
-                    "Используй для структуры. Значения — только из [Контекста]/ToolMessage."
-                )))
+        # _has_context = bool(context and context.strip())
+        # _allow_preliminary = _has_context or self.config.MODE == "llm_only"
+        #
+        # if preliminary_answer and len(preliminary_answer) >= 30:
+        #     if not _allow_preliminary:
+        #         logger.warning(
+        #             "[%s] rag-flow: preliminary отброшен — retrieval пуст, "
+        #             "tool_call роутер не сделал. Вероятная галлюцинация по аналогии.",
+        #             user_id,
+        #         )
+        #     else:
+        #         messages.insert(-1, SystemMessage(content=(
+        #             "Черновик от роутера (НЕ факты):\n"
+        #             f"{preliminary_answer}\n\n"
+        #             "Используй для структуры. Значения — только из [Контекста]/ToolMessage."
+        #         )))
 
         log_prompt_stats(user_id, messages, branch="RAG")
         log_full_messages(user_id, messages, branch="RAG")
@@ -673,5 +768,16 @@ class AnswerGenerator:
                 h.add_message(AIMessage(content=full))
             except Exception as e:
                 logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
+
+        if attachments:
+            # Уже в ответе (LLM сохранил ![](...) в тексте)? — не дублируем.
+            missing = [a for a in attachments if a.get("url") and a["url"] not in full]
+            if missing:
+                yield {"type": "attachments", "items": missing}
+            else:
+                logger.debug(
+                    "[%s] attachments: все %d URL уже в ответе — fallback не нужен",
+                    user_id, len(attachments),
+                )
 
         logger.debug(f"[{user_id}] 🎯 RAG-flow: {time.time() - start_time:.2f}с")

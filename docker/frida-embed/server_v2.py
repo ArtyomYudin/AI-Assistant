@@ -17,10 +17,10 @@ logger = logging.getLogger(__name__)
 # --- Конфигурация ---
 MODEL_NAME = os.environ.get("EMBEDDING_MODEL", "ai-forever/FRIDA-Embeddings-V2-2B")
 MODEL_LOCAL_PATH = f"/models/{MODEL_NAME}"
-BATCH_SIZE = 16
-BATCH_TIMEOUT = 0.05
-MAX_SEQ_LENGTH = 4096  # Можно поднять до 32768 при достаточном VRAM
-MAX_TOKENS_CAP = 256   # Лимит токен-векторов на документ под схему Milvus
+BATCH_SIZE: int = int(os.environ.get("BATCH_SIZE", 16))
+BATCH_TIMEOUT: float = float(os.environ.get("BATCH_TIMEOUT", 0.05))
+MAX_SEQ_LENGTH: int = int(os.environ.get("MAX_SEQ_LENGTH", 4096))  # Можно поднять до 32768 при достаточном VRAM
+MAX_TOKENS_CAP: int = int(os.environ.get("MAX_TOKENS_CAP", 256))   # Лимит токен-векторов на документ под схему Milvus
 
 # --- Загрузка модели ---
 model_path = MODEL_LOCAL_PATH if os.path.exists(MODEL_LOCAL_PATH) else MODEL_NAME
