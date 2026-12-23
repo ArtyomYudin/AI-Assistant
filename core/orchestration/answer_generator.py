@@ -17,6 +17,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import AsyncIterator, Awaitable, Callable, List, Optional
 
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 Retriever = Callable[[str, Optional[str]], Awaitable[List[Document]]]
 HistoryFactory = Callable[[str], RedisChatHistory]
 
+_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
 class AnswerGenerator:
     """
@@ -212,6 +214,20 @@ class AnswerGenerator:
     #     except Exception as e:
     #         logger.exception(f"[{user_id}] ❌ Ошибка tool-check: {e}")
     #         return None, tool_messages
+
+
+    @staticmethod
+    def _strip_image_urls(text: str) -> str:
+        """Заменяет ![alt](url) на [alt]/[скриншот] — для истории LLM."""
+
+        def _repl(m: re.Match) -> str:
+            alt = (m.group(1) or "").strip()
+            # Docling кладёт "Image" — бесполезный alt
+            if alt and alt.lower() not in ("image", "img"):
+                return f"[{alt}]"
+            return "[скриншот]"
+
+        return _IMG_RE.sub(_repl, text)
 
 
     async def _tool_check(
@@ -567,7 +583,8 @@ class AnswerGenerator:
                 # устаревает, дублирует AI-ответ и раздувает контекст.
                 # Если пользователь задаст follow-up — модель вызовет инструмент
                 # снова (0.5–1.7с), это дешевле, чем хранить 2000 токенов stale JSON.
-                h.add_message(AIMessage(content=llm_only_reply))
+                # h.add_message(AIMessage(content=llm_only_reply))
+                h.add_message(AIMessage(content=_strip_image_urls(llm_only_reply)))
             except Exception as e:
                 logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
 
@@ -765,7 +782,8 @@ class AnswerGenerator:
             try:
                 h = self.history_factory(user_id)
                 h.add_message(HumanMessage(content=question))
-                h.add_message(AIMessage(content=full))
+                # h.add_message(AIMessage(content=full))
+                h.add_message(AIMessage(content=_strip_image_urls(full)))
             except Exception as e:
                 logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
 
