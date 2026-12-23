@@ -147,35 +147,35 @@ services:
 #    ipc: host
 
   # === FRIDA Embeddings на GPU1 ===
-  frida-embeddings:
-    build:
-      context: ./docker/frida-embed
-      dockerfile: Dockerfile
-    container_name: embeddings
-    restart: unless-stopped
-    devices:
-      - /dev/kfd
-      - /dev/dri
-    group_add:
-      - video
-    shm_size: "8g"
-    security_opt:
-      - seccomp=unconfined
-      - apparmor=unconfined
-    cap_add:
-      - SYS_PTRACE
-    environment:
-      - HSA_OVERRIDE_GFX_VERSION=9.0.6    # КРИТИЧНО ДЛЯ MI50
-      - ROCR_VISIBLE_DEVICES=1
-      - HIP_VISIBLE_DEVICES=1
-      - CUDA_VISIBLE_DEVICES=1
-      - MODEL_NAME=ai-forever/FRIDA
-    volumes:
-      - /storage/models:/models
-    ports:
-      - "8000:8000"
-    command: >
-      uvicorn server:app --host 0.0.0.0 --port 8000
+#  frida-embeddings:
+#    build:
+#      context: ./docker/frida-embed
+#      dockerfile: Dockerfile
+#    container_name: embeddings
+#    restart: unless-stopped
+#    devices:
+#      - /dev/kfd
+#      - /dev/dri
+#    group_add:
+#      - video
+#    shm_size: "8g"
+#    security_opt:
+#      - seccomp=unconfined
+#      - apparmor=unconfined
+#    cap_add:
+#      - SYS_PTRACE
+#    environment:
+#      - HSA_OVERRIDE_GFX_VERSION=9.0.6    # КРИТИЧНО ДЛЯ MI50
+#      - ROCR_VISIBLE_DEVICES=1
+#      - HIP_VISIBLE_DEVICES=1
+#      - CUDA_VISIBLE_DEVICES=1
+#      - MODEL_NAME=ai-forever/FRIDA
+#    volumes:
+#      - /storage/models:/models
+#    ports:
+#      - "8000:8000"
+#    command: >
+#      uvicorn server:app --host 0.0.0.0 --port 8000
 
   frida-embeddings-v2:
     build:
