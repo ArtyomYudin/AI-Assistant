@@ -15,6 +15,11 @@
 # limitations under the License.
 
 import asyncio
+from pathlib import Path
+
+from fastapi.staticfiles import StaticFiles
+from starlette.responses import FileResponse
+
 import config.logging_config # noqa: F401 — настраивает логи ДО core.*
 import json
 import uuid
@@ -210,6 +215,14 @@ with gr.Blocks(title="RAG — Internal UI") as demo:
                 outputs=out,
             )
 
+static_dir = Path(cfg.PROJECT_ROOT) / "static"
+
+@demo.app.get("/static/images/{path:path}")
+async def serve_static_images(path: str):
+    file_path = static_dir / "images" / path
+    if not file_path.exists() or not file_path.is_file():
+        return FileResponse(status_code=404)
+    return FileResponse(str(file_path))
 
 if __name__ == "__main__":
     launch_kwargs = {

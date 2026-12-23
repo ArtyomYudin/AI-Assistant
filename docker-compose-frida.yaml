@@ -424,11 +424,21 @@ services:
       - MAIL_AUDIT_SSH_KEY=/app/config/id_ed25519_mail_auditor
       - EXCHANGE_HOST=
       - EXCHANGE_SVC_PASS=
+      # ── индексация ─────────────────────────────────────
+      - INDEX_ADMINS=keeper
+      # ── эмбеддинги / хранилище ─────────────────────────
+      - EMBEDDING_MODEL_PATH=/models/ai-forever/FRIDA-Embeddings-V2-2B
+      - IMAGE_STORAGE_BACKEND=local
+      - STATIC_IMAGES_DIR=static/images
+      - STATIC_IMAGES_URL_PREFIX=/static/images
     ports:
       - "8008:8008"
     volumes:
       - /storage/models/t-tech/T-lite-it-2.1-tokenizer:/models/t-tech/T-lite-it-2.1-tokenizer:ro
+      - /storage/models/ai-forever/FRIDA-Embeddings-V2-2B:/models/ai-forever/FRIDA-Embeddings-V2-2B:ro
       - ./config/id_ed25519_mail_auditor:/app/config/id_ed25519_mail_auditor:ro
+      - /storage/scraped_data:/app/scraped_data
+      - /storage/static:/app/static
     command: >
       uvicorn api.app:app --host 0.0.0.0 --port 8008 --log-level debug
     depends_on:

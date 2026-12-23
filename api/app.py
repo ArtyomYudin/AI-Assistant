@@ -1,6 +1,7 @@
 # api/app.py
 
 import json
+import os
 
 import config.logging_config  # noqa: F401 — настраивает логи ДО core.*
 
@@ -27,6 +28,18 @@ logger = logging.getLogger(__name__)
 
 cfg = RAGConfig()
 core: RAGCore | None = None
+
+
+_INDEX_ADMINS = {
+    u.strip().lower()
+    for u in os.getenv("INDEX_ADMINS", "keeper").split(",")
+    if u.strip()
+}
+
+def require_index_admin(user_id: str = Depends(get_current_user)) -> str:
+    if user_id.lower() not in _INDEX_ADMINS:
+        raise HTTPException(403, "Admin only")
+    return user_id
 
 
 # ─── Lifespan ────────────────────────────────────────────────
@@ -182,7 +195,7 @@ async def ask_stream(
 
 # ─── Индексация — только админ ───────────────────────────────
 @app.post("/index")
-async def index_all(user_id: str = Depends(get_current_user)):
+async def index_all(user_id: str = Depends(require_index_admin)):
     rag = core
     if rag is None:
         raise HTTPException(503, "RAGCore not initialized")
