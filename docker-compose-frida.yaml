@@ -443,7 +443,7 @@ services:
       uvicorn api.app:app --host 0.0.0.0 --port 8008 --log-level debug
     depends_on:
       - llm-llama
-      - frida-embeddings
+      - frida-embeddings-v2
       - reranker
       - redis
       - milvus
