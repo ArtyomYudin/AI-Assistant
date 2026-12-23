@@ -281,6 +281,21 @@ class CollectionManager:
         self.router = None
 
 
+    async def _invalidate_router(self) -> None:
+        """Сброс ТОЛЬКО роутер-состояния в Redis (без удаления коллекций Milvus)."""
+        try:
+            await self.redis.delete(REDIS_ROUTER_KEY)
+            removed_emb = 0
+            async for key in self.redis.scan_iter(f"{REDIS_EMB_PREFIX}*"):
+                await self.redis.delete(key)
+                removed_emb += 1
+            logger.info("Router invalidated: router_state + %d vectors", removed_emb)
+        except Exception as e:
+            logger.exception("Ошибка при инвалидации роутера: %s", e)
+        self.router = None
+        # self.collections не трогаем — в build_all_collections он заполнится заново
+
+
     async def build_all_collections(self):
         """
         Сканирует DATA_DIR, индексирует каждую подпапку как отдельную коллекцию Milvus.
@@ -291,10 +306,10 @@ class CollectionManager:
         # 1. Опционально: полная очистка перед переиндексацией
         if getattr(self.config, "DROP_ALL_COLLECTIONS", False):
             await self._drop_all_collections()
-            logger.warning(
-                "DROP_ALL_COLLECTIONS=True сработал — коллекции удалены. "
-                "Не забудьте выставить флаг обратно в False."
-            )
+        else:
+            # DROP=false, но мы всё равно переиндексируем — сбрасываем роутер,
+            # чтобы не восстановить старые векторы в build_router
+            await self._invalidate_router()
 
         root = Path(self.config.DATA_DIR)
         if not root.exists():

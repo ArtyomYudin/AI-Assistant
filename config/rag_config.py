@@ -94,7 +94,7 @@ class RAGConfig(BaseSettings):
     # Полностью удалить все коллекции Milvus и очистить состояние роутера в Redis.
     # ВНИМАНИЕ: после использования рекомендуется выставить обратно в False,
     # иначе при каждом старте коллекции будут удаляться и переиндексироваться.
-    DROP_ALL_COLLECTIONS: bool = os.getenv("DROP_ALL_COLLECTIONS", "True").lower() == "true"
+    DROP_ALL_COLLECTIONS: bool = os.getenv("DROP_ALL_COLLECTIONS", "False").lower() == "true"
     HYBRID_SEARCH_SCORE_THRESHOLD: float = float(os.getenv("HYBRID_SEARCH_SCORE_THRESHOLD", 0.3))
 
     # RAG-параметры multi-collection retrieval
