@@ -584,7 +584,7 @@ class AnswerGenerator:
                 # Если пользователь задаст follow-up — модель вызовет инструмент
                 # снова (0.5–1.7с), это дешевле, чем хранить 2000 токенов stale JSON.
                 # h.add_message(AIMessage(content=llm_only_reply))
-                h.add_message(AIMessage(content=_strip_image_urls(llm_only_reply)))
+                h.add_message(AIMessage(content=self._strip_image_urls(llm_only_reply)))
             except Exception as e:
                 logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
 
@@ -783,7 +783,7 @@ class AnswerGenerator:
                 h = self.history_factory(user_id)
                 h.add_message(HumanMessage(content=question))
                 # h.add_message(AIMessage(content=full))
-                h.add_message(AIMessage(content=_strip_image_urls(full)))
+                h.add_message(AIMessage(content=self._strip_image_urls(full)))
             except Exception as e:
                 logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
 
