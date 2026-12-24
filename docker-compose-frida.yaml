@@ -430,7 +430,7 @@ services:
       - EMBEDDING_MODEL_PATH=/models/ai-forever/FRIDA-Embeddings-V2-2B
       - IMAGE_STORAGE_BACKEND=local
       - STATIC_IMAGES_DIR=static/images
-      - STATIC_IMAGES_URL_PREFIX=/static/images
+      - STATIC_IMAGES_URL_PREFIX=/ask/static/images
     ports:
       - "8008:8008"
     volumes:
