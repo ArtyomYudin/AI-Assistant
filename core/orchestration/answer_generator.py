@@ -17,9 +17,8 @@
 import asyncio
 import json
 import logging
-import re
 import time
-from typing import AsyncIterator, Awaitable, Callable, List, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 
 from langchain_core.documents import Document
 from langchain_core.messages import (
@@ -32,32 +31,34 @@ from core.models.model_provider import ModelProvider
 from core.common.polite_detector import PoliteDetector
 from core.orchestration.prompt_builder import PromptBuilder
 from core.orchestration.prompt_diagnostics import log_full_messages, log_prompt_stats
+from core.orchestration.image_placeholders import ImagePlaceholderEngine
 from core.models.rate_limiter import LLMRateLimiter, RateLimitExceeded
 from core.tools.context import run_tool_calls_with_attachments
 from core.tools.executor import ToolExecutor
 from core.common.text import count_tokens, count_msg_tokens, truncate_text_by_tokens
 from core.tools.hints import format_tool_hint
 from core.tools.shared.email_sanitizer import sanitize_mail_arg
+from core.tools.arg_validation import find_invalid_subject
+from core.tools.registry import get_email_arg_keys
 
 logger = logging.getLogger(__name__)
 
 Retriever = Callable[[str, Optional[str]], Awaitable[List[Document]]]
 HistoryFactory = Callable[[str], RedisChatHistory]
 
-_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
 class AnswerGenerator:
     """
-    Стримит ответ пользователю.
+    Streams answers to the user.
 
-    Диспетчеризация:
-      1) пустой вопрос / вежливая фраза → мгновенный ответ
-      2) параллельно: retrieval + история
-      3) tool-check
-      4) три исхода tool-check:
-            A) tool_calls → tool-flow (tool + RAG-контекст параллельно)
-            B) content-уточнение ('?' + <300) → прямой ответ, retrieval отменяется
-            C) иначе → rag-flow (без «черновика»)
+    Dispatch:
+      1) empty / polite → instant reply
+      2) parallel: retrieval + history
+      3) tool-check (router)
+      4) three outcomes:
+           A) tool_calls → tool-flow (tool + RAG context, parallel)
+           B) clarification ('?' + <300 chars) → direct reply, retrieval cancelled
+           C) otherwise → rag-flow (no "draft" from router)
     """
 
     def __init__(
@@ -79,7 +80,7 @@ class AnswerGenerator:
         self.tool_executor = tool_executor
         self.llm_limiter = limiter
 
-    # ── Публичная точка входа ────────────────────────────────────
+    # ── Public entry point ─────────────────────────────────────
 
     async def stream(self, question: str, user_id: str = "default") -> AsyncIterator[dict]:
         start_time = time.time()
@@ -93,21 +94,15 @@ class AnswerGenerator:
             yield {"type": "response", "text": PoliteDetector.reply(question)}
             return
 
-        # обрезаем для LLM сразу на входе. Retrieval получает
-        # оригинал — ему важна полная семантика. Всё, что идёт в LLM
-        # (tool-check, tool-flow, rag-flow), использует обрезанную версию.
-        question_for_llm = truncate_text_by_tokens(
-            question, self.config.MAX_QUESTION_TOKENS
-        )
+        question_for_llm = truncate_text_by_tokens(question, self.config.MAX_QUESTION_TOKENS)
         if len(question_for_llm) < len(question):
             logger.warning(
-                "[%s] Question обрезан для LLM: %d → %d символов",
-                user_id, len(question), len(question_for_llm),
+                f"[{user_id}] Question обрезан: {len(question)} → {len(question_for_llm)}"
             )
 
         yield {"type": "status", "text": "🔍 Ищу информацию...\n"}
 
-        # Параллельный старт: retrieval + история
+        # Parallel: retrieval + history
         retrieval_task = asyncio.create_task(self.retriever(question, user_id))
         history_task = asyncio.create_task(
             asyncio.to_thread(self.history_factory(user_id).get_messages)
@@ -120,33 +115,45 @@ class AnswerGenerator:
             logger.exception(f"[{user_id}] ❌ Ошибка истории: {e}")
             hist = []
 
-        # Tool-check
-        # передаём обрезанный question дальше
         first_response, tool_messages = await self._tool_check(
-            question_for_llm, hist, user_id
+            question_for_llm, hist, user_id,
         )
 
-        # if first_response and getattr(first_response, "tool_calls", None):
-        #     async for chunk in self._tool_flow(
-        #         question, user_id, hist, tool_messages, first_response,
-        #         retrieval_task, start_time,
-        #     ):
-        #         yield chunk
-        # else:
-        #     # tool-check мог сгенерировать текст, но без tool_calls —
-        #     # в этом случае передаём его в RAG как «черновик структуры».
-        #     # Роутер не должен давать фактический ответ (system prompt
-        #     # это запрещает), но если дал — используем только для понимания
-        #     # структуры, не как источник значений (см. _rag_flow).
-        #     preanswer = ""
-        #     if first_response and getattr(first_response, "content", None):
-        #         preanswer = first_response.content.strip()
-        #     async for chunk in self._rag_flow(
-        #         question, user_id, hist, retrieval_task, start_time, preliminary_answer=preanswer,
-        #     ):
-        #         yield chunk
+        async for chunk in self._dispatch(
+            first_response=first_response,
+            tool_messages=tool_messages,
+            question=question,
+            hist=hist,
+            retrieval_task=retrieval_task,
+            start_time=start_time,
+            user_id=user_id,
+        ):
+            yield chunk
 
-        # ── Ветка A: tool_calls → tool_flow (гибрид: tool + RAG) ────
+
+    async def _dispatch(
+        self,
+        *,
+        first_response: Optional[BaseMessage],
+        tool_messages: List[BaseMessage],
+        question: str,
+        hist: List[BaseMessage],
+        retrieval_task: asyncio.Task,
+        start_time: float,
+        user_id: str,
+    ) -> AsyncIterator[dict]:
+        """Route after tool-check: tool_calls → clarification → RAG."""
+        # ── Ветка A: tool_calls → tool_flow ─────────────────────
+        if first_response and getattr(first_response, "tool_calls", None):
+            invalid = find_invalid_subject(first_response.tool_calls)
+            if invalid:
+                tc_name, key, val = invalid
+                logger.warning(
+                    f"[{user_id}] tool_call {tc_name}.{key}={val!r} — не похоже "
+                    f"на email/логин/ФИО. Отбрасываю tool_calls → RAG."
+                )
+                first_response = AIMessage(content="", tool_calls=[])
+
         if first_response and getattr(first_response, "tool_calls", None):
             async for chunk in self._tool_flow(
                     question, user_id, hist, tool_messages, first_response,
@@ -155,103 +162,62 @@ class AnswerGenerator:
                 yield chunk
             return
 
-        # ── Ветка B: уточнение (content c '?' и короткий) ───────────
         content = (first_response.content or "").strip() if first_response else ""
+
+        # Branch B: clarification from router
         if content and content.endswith("?") and len(content) < 300:
-            logger.info(
-                "[%s] tool-check вернул уточнение: %r",
-                user_id, content[:80],
-            )
+            logger.info(f"[{user_id}] tool-check → уточнение: {content[:80]!r}")
             if not retrieval_task.done():
                 retrieval_task.cancel()
+            self._save_clarification(user_id, question, content)
             yield {"type": "response", "text": content}
             return
 
-        # ── Ветка C: content есть, но это не уточнение (отказ/шум) ──
+        # Branch C: content is noise (rejection), fall through to RAG
         if content:
             logger.warning(
-                "[%s] tool-check вернул content без tool_calls и без '?': %r. "
-                "Отброшен, идём в RAG (см. QA_PROMPT_TOOL_CHECK_SYSTEM).",
-                user_id, content[:80],
+                f"[{user_id}] tool-check content без '?': {content[:80]!r}. Отброшен → RAG."
             )
 
-        # ── Ветка C (продолжение): обычный RAG-путь ─────────────────
         async for chunk in self._rag_flow(
-                question, user_id, hist, retrieval_task, start_time,
+            question, user_id, hist, retrieval_task, start_time,
         ):
             yield chunk
 
-    # ── Tool-check ───────────────────────────────────────────────
 
-    # async def _tool_check(
-    #     self,
-    #     question: str,
-    #     hist: List[BaseMessage],
-    #     user_id: str,
-    # ) -> tuple[Optional[BaseMessage], List[BaseMessage]]:
-    #     truncated_tool_hist = self.prompts.truncate_history_safe(
-    #         hist, self.config.MAX_TOOL_HISTORY_TOKENS
-    #     )
-    #     # Используем единый счётчик с tool_calls — иначе AIMessage с
-    #     # tool_calls занижает бюджет и попадает в LLM с переполнением.
-    #     tool_hist_tokens = sum(
-    #         count_msg_tokens(m, include_role=True) for m in truncated_tool_hist
-    #     )
-    #     logger.debug(
-    #         f"[{user_id}] 🧠 Tool-check история сжата: {len(truncated_tool_hist)}/"
-    #         f"{len(hist)} сообщений ({tool_hist_tokens} токенов)"
-    #     )
-    #
-    #     tool_messages: List[BaseMessage] = [
-    #         SystemMessage(content=self.config.QA_PROMPT_TOOL_CHECK_SYSTEM),
-    #         *truncated_tool_hist,
-    #         HumanMessage(content=question),
-    #     ]
-    #
-    #     try:
-    #         first_response = await self.models.tool_check_llm.ainvoke(tool_messages)
-    #         return first_response, tool_messages
-    #     except Exception as e:
-    #         logger.exception(f"[{user_id}] ❌ Ошибка tool-check: {e}")
-    #         return None, tool_messages
+    def _save_clarification(
+        self, user_id: str, question: str, clarification: str,
+    ) -> None:
+        """Save router clarification to history (next turn sees the Q/A pair)."""
+        try:
+            h = self.history_factory(user_id)
+            h.add_message(HumanMessage(content=question))
+            h.add_message(AIMessage(content=clarification))
+        except Exception as e:
+            logger.warning(f"[{user_id}] Не удалось сохранить router-уточнение: {e}")
 
-
-    @staticmethod
-    def _strip_image_urls(text: str) -> str:
-        """Заменяет ![alt](url) на [alt]/[скриншот] — для истории LLM."""
-
-        def _repl(m: re.Match) -> str:
-            alt = (m.group(1) or "").strip()
-            # Docling кладёт "Image" — бесполезный alt
-            if alt and alt.lower() not in ("image", "img"):
-                return f"[{alt}]"
-            return "[скриншот]"
-
-        return _IMG_RE.sub(_repl, text)
-
+    # ── Router (tool-check) ────────────────────────────────────
 
     async def _tool_check(
-            self,
-            question: str,
-            hist: List[BaseMessage],
-            user_id: str,
+        self,
+        question: str,
+        hist: List[BaseMessage],
+        user_id: str,
     ) -> tuple[Optional[BaseMessage], List[BaseMessage]]:
-        # Hint из отдельного хранилища (см. _tool_flow, где он пишется).
-        # НЕ из messages[] — это позволяет не ломать RAG-контекст.
         try:
-            last_tool_call_hint = self.history_factory(user_id).get_last_tool_hint()
+            last_hint = self.history_factory(user_id).get_last_tool_hint()
         except Exception as e:
-            logger.warning("[%s] hint unavailable: %s", user_id, e)
-            last_tool_call_hint = None
+            logger.warning(f"[{user_id}] hint unavailable: {e}")
+            last_hint = None
 
         tool_messages: List[BaseMessage] = [
             SystemMessage(content=self.config.QA_PROMPT_TOOL_CHECK_SYSTEM),
         ]
 
-        if last_tool_call_hint:
+        if last_hint:
             tool_messages.append(SystemMessage(content=(
                 f"Предыдущий успешный tool_call (контекст темы, НЕ данные):\n"
-                f"  {last_tool_call_hint}\n\n"
+                f"  {last_hint}\n\n"
                 "Если ТЕКУЩИЙ вопрос — продолжение той же темы (другой субъект, "
                 "другой период, другой статус) — вызови ТОТ ЖЕ инструмент, "
                 "пересмотрев параметры под текущий вопрос.\n"
@@ -259,14 +225,42 @@ class AnswerGenerator:
                 "Для нового субъекта возьми ФИО/email из текущего вопроса."
             )))
 
+        # History + clarification context
+        if hist:
+            try:
+                truncated_hist = self.prompts.truncate_history_safe(
+                    hist, self.config.MAX_TOOL_HISTORY_TOKENS,
+                )
+            except Exception as e:
+                logger.warning(f"[{user_id}] truncate_history_safe failed: {e}")
+                truncated_hist = []
+
+            last_ai_text = self._last_ai_text(hist)
+
+            if last_ai_text.endswith("?"):
+                tool_messages.append(SystemMessage(content=(
+                    "★ Пользователь сейчас отвечает на уточнение, которое было "
+                    "задано в предыдущем AI-сообщении:\n"
+                    f"  {last_ai_text[:400]}\n\n"
+                    "Пересмотри историю целиком:\n"
+                    "• Если ИСХОДНЫЙ вопрос требовал инструмент, и уточнение было "
+                    "про отсутствующий параметр (email / ФИО / логин / период), "
+                    "а пользователь сейчас его дал — вызывай инструмент.\n"
+                    "• Если уточнение было про предметную область (RAG-домен: "
+                    "инструкции, регламенты, «личный или общий», «какой раздел») — "
+                    "верни content = \"\" (пусто), RAG-система ответит.\n"
+                    "НЕ задавай новое уточнение — информация уже есть в истории."
+                )))
+
+            if truncated_hist:
+                tool_messages.extend(truncated_hist)
+
         tool_messages.append(HumanMessage(content=question))
 
-        tool_hist_tokens = sum(
-            count_msg_tokens(m, include_role=True) for m in tool_messages
-        )
+        tool_hist_tokens = sum(count_msg_tokens(m, include_role=True) for m in tool_messages)
         logger.debug(
-            f"[{user_id}] 🧠 Tool-check: hint+topic "
-            f"({tool_hist_tokens} tok, hint={bool(last_tool_call_hint)})"
+            f"[{user_id}] 🧠 Tool-check: hint+topic ({tool_hist_tokens} tok, "
+            f"hint={bool(last_hint)}, hist={len(hist)})"
         )
 
         try:
@@ -276,7 +270,16 @@ class AnswerGenerator:
             logger.exception(f"[{user_id}] ❌ Ошибка tool-check: {e}")
             return None, tool_messages
 
-    # ── Ветка A: tool-flow ──────────────────────────────────────
+
+    @staticmethod
+    def _last_ai_text(hist: List[BaseMessage]) -> str:
+        """Content of the last AI message — for clarification detection."""
+        for m in reversed(hist):
+            if getattr(m, "type", None) == "ai":
+                return ((m.content or "") or "").strip()
+        return ""
+
+    # ── Branch A: tool-flow ────────────────────────────────────
 
     async def _tool_flow(
         self,
@@ -285,321 +288,254 @@ class AnswerGenerator:
         hist: List[BaseMessage],
         tool_messages: List[BaseMessage],
         first_response: BaseMessage,
-        retrieval_task: "asyncio.Task[List[Document]]",
+        retrieval_task: asyncio.Task,
         start_time: float,
     ) -> AsyncIterator[dict]:
-        # Дожидаемся retrieval (он уже стартовал параллельно)
-        retrieval_docs: List[Document] = []
-        try:
-            retrieval_docs = await asyncio.wait_for(retrieval_task, timeout=5.0)
-            logger.info(
-                "[%s] tool-flow: retrieval вернул %d docs (для RAG-контекста)",
-                user_id, len(retrieval_docs),
-            )
-        except asyncio.TimeoutError:
-            logger.warning(
-                "[%s] tool-flow: retrieval не успел за 5с — работаю без RAG",
-                user_id,
-            )
-            if not retrieval_task.done():
-                retrieval_task.cancel()
-        except Exception as e:
-            logger.warning(
-                "[%s] tool-flow: retrieval ошибка (%s) — работаю без RAG",
-                user_id, e,
-            )
+        # 1. Await retrieval (already running in parallel)
+        retrieval_docs = await self._await_retrieval(retrieval_task, user_id, timeout=5.0)
 
         yield {"type": "status", "text": "🛠️ Выполняю внешний запрос...\n"}
 
+        # 2. Drop router's content (service reasoning)
         if first_response.tool_calls and first_response.content:
             logger.debug(
-                "[%s] tool-flow: отбрасываю content роутера (%d chars) — служебный разбор",
-                user_id, len(first_response.content),
+                f"[{user_id}] tool-flow: отбрасываю content роутера "
+                f"({len(first_response.content)} chars)"
             )
-            first_response = AIMessage(
-                content="",
-                tool_calls=first_response.tool_calls,
-            )
+            first_response = AIMessage(content="", tool_calls=first_response.tool_calls)
         tool_messages.append(first_response)
-        # tool_messages.append(first_response)
 
-        # ── Санитизация args для инструментов с email-аргументами ──
-        # Модель 8B иногда транслитерирует ('a.павлов@' вместо 'a.pavlov@'),
-        # вставляет пробелы ('s. yudin@') или подменяет редкую фамилию на
-        # частотную ('pavlov' → 'ivanov'). Санитайзер берёт канонический email
-        # из user_query, если он там есть.
+        # 3. Sanitize email args
+        self._sanitize_tool_args(first_response.tool_calls, question, user_id)
 
-        _EMAIL_TOOLS = {"check_mail_logs"}  # расширять при добавлении новых
-
-        for tc in first_response.tool_calls:
-            if tc["name"] not in _EMAIL_TOOLS:
-                continue
-            args = dict(tc.get("args") or {})
-            for key in ("sender", "recipient"):
-                if args.get(key):
-                    original = args[key]
-                    cleaned = sanitize_mail_arg(original, user_query=question)
-                    if cleaned and cleaned != original:
-                        logger.warning(
-                            "[%s] tool_call %s.%s: %r -> %r (sanitized)",
-                            user_id, tc["name"], key, original, cleaned,
-                        )
-                        args[key] = cleaned
-            # Передаём user_query в сам инструмент (для _resolve_mail_filter)
-            args["user_query"] = question
-            tc["args"] = args
-
-        # Хелпер инкапсулирует set_current_tool_call_id + exec + pop
-        # внутри одной таски. ContextVar изолирован по asyncio-таске,
-        # поэтому pop должен происходить там же, где set — иначе
-        # attachments теряются (см. core/tools/context.py).
+        # 4. Execute tools
         results, attached_markdown = await run_tool_calls_with_attachments(
             first_response.tool_calls,
             self.tool_executor.exec_tool,
         )
 
+        # Sanitize tool results before LLM:
+        #   - success → as-is
+        #   - error + RAG context available → neutral marker (LLM answers by [Контекст])
+        #   - error + no RAG → keep original (user needs to know why data unavailable)
+        has_rag = bool(retrieval_docs)
         for tc, result in zip(first_response.tool_calls, results):
-            tool_messages.append(
-                ToolMessage(
-                    content=json.dumps(result, ensure_ascii=False),
-                    tool_call_id=tc["id"],
-                )
+            content = self._prepare_tool_result_for_llm(
+                tc, result, has_rag=has_rag, user_id=user_id,
             )
+            tool_messages.append(ToolMessage(
+                content=json.dumps(content, ensure_ascii=False),
+                tool_call_id=tc["id"],
+            ))
 
         if attached_markdown:
             logger.info(
-                "[%s] tool-flow: attachments collected (%d chars)",
-                user_id, len(attached_markdown),
+                f"[{user_id}] tool-flow: attachments collected "
+                f"({len(attached_markdown)} chars)"
             )
 
-        # Сохраняем hint последнего tool_call для следующего turn'а.
-        # Делаем это ДО стриминга ответа: даже если LLM упадёт, следующий
-        # вопрос должен знать «о чём был прошлый запрос» (hint — это про
-        # tool_call, а не про ответ).
-        if first_response.tool_calls:
-            try:
-                tc0 = first_response.tool_calls[0]
-                hint = format_tool_hint(tc0["name"], tc0.get("args") or {})
-                self.history_factory(user_id).set_last_tool_hint(hint)
-                logger.debug("[%s] tool-flow: hint saved: %s", user_id, hint)
-            except Exception as e:
-                logger.warning("[%s] tool-flow: save hint failed: %s", user_id, e)
+        # 5. Save hint for next turn
+        self._save_tool_hint(user_id, first_response.tool_calls)
 
         yield {"type": "status", "text": "🧠 Формирую ответ...\n"}
 
-        # Заменяем system-промпт роутера на боевой QA-промпт
+        # 6. Replace router system prompt with QA prompt
         tool_messages[0] = SystemMessage(
             content=self.prompts.get_system_prompt(self.config.MODE)
         )
 
-        # Добавляем RAG-контекст, если retrieval что-то нашёл
-
-        # считаем уже занятый бюджет ДО вставки RAG-контекста ──
-        # tool_messages на этой строке содержит:
-        #   QA-system + truncated_tool_hist + Human(question)
-        #   + AIMessage(tool_calls) + ToolMessage(JSON result)
-        already_used_tokens = sum(
-            count_msg_tokens(m, include_role=True) for m in tool_messages
+        # 7. Attach RAG context (with image placeholders) if budget allows
+        engine = ImagePlaceholderEngine()
+        await self._attach_rag_context(
+            tool_messages, retrieval_docs, engine, hist, question, user_id,
         )
-        rag_budget = (
-                self.config.MAX_CONTEXT_TOKENS
-                - already_used_tokens
-                - self.config.RESERVED_FOR_COMPLETION
-        )
-        logger.info(
-            "[%s] tool-flow budget: already_used=%d tok, rag_budget=%d tok "
-            "(max_context=%d, completion_reserve=%d)",
-            user_id, already_used_tokens, rag_budget,
-            self.config.MAX_CONTEXT_TOKENS, self.config.RESERVED_FOR_COMPLETION,
-        )
-        log_prompt_stats(user_id, tool_messages, branch="tool-flow/pre-rag")
-
-        if retrieval_docs and rag_budget > self.config.MIN_DOC_TOKEN:
-            try:
-                rag_context, _, _ = self.prompts.build_context(
-                    retrieval_docs, hist, question,
-                    available_override=rag_budget,
-                )
-                if rag_context.strip():
-                    # tool_messages.insert(
-                    #     1,
-                    #     SystemMessage(content=(
-                    #         "Дополнительный контекст из внутренних документов "
-                    #         "(относится к части вопроса про инфраструктуру):\n"
-                    #         f"{rag_context}"
-                    #     )),
-                    # )
-                    tool_messages.append(SystemMessage(content=(
-                        "Контекст из внутренних документов для ответа на часть вопроса, "
-                        "НЕ покрытую инструментами:\n"
-                        f"{rag_context}\n\n"
-                        "★ Ответь на ВСЕ части вопроса: и ту, что покрыта ToolMessage, "
-                        "и ту, что относится к этому контексту. "
-                        "Значения из контекста (IP, модели, расположения) приводи полностью."
-                    )))
-                    logger.info(
-                        "[%s] tool-flow: RAG-контекст добавлен (%d chars, ~%d tok)",
-                        user_id, len(rag_context), count_tokens(rag_context),
-                    )
-                else:
-                    logger.info(
-                        "[%s] tool-flow: RAG-контекст пуст (build_context вернул '')",
-                        user_id,
-                    )
-            except Exception as e:
-                logger.warning(
-                    "[%s] tool-flow: не удалось построить RAG-контекст: %s",
-                    user_id, e,
-                )
-        elif retrieval_docs:
-            # Бюджета нет — вставка RAG-контекста гарантированно приведёт к 400.
-            logger.warning(
-                "[%s] tool-flow: ⚠️ RAG-контекст пропущен — rag_budget=%d tok "
-                "≤ MIN_DOC_TOKEN=%d. already_used=%d + completion=%d > "
-                "MAX_CONTEXT_TOKENS=%d",
-                user_id, rag_budget, self.config.MIN_DOC_TOKEN,
-                already_used_tokens, self.config.RESERVED_FOR_COMPLETION,
-                self.config.MAX_CONTEXT_TOKENS,
-            )
 
         log_prompt_stats(user_id, tool_messages, branch="tool-flow")
         log_full_messages(user_id, tool_messages, branch="tool-flow")
         self.tool_executor.validate_tool_calls(tool_messages, user_id)
 
-        attachments = []
-        seen_urls = set()
-        for d in retrieval_docs:
-            for url in d.metadata.get("image_urls", []) or []:
-                if url in seen_urls:
+        attachments = self._collect_attachments(retrieval_docs)
+
+        # 8. Stream LLM
+        async for chunk in self._stream_llm(
+            question=question,
+            messages=tool_messages,
+            engine=engine,
+            attachments=attachments,
+            user_id=user_id,
+            start_time=start_time,
+            flow_label="TOOL-FLOW",
+            yield_first_token_status=False,
+            attached_markdown=attached_markdown,
+            extra_metrics={
+                "tools": str([tc["name"] for tc in first_response.tool_calls]),
+            },
+        ):
+            yield chunk
+
+    async def _await_retrieval(
+        self, task: asyncio.Task, user_id: str, timeout: float = 5.0,
+    ) -> List[Document]:
+        """Await retrieval with timeout. Returns [] on any failure."""
+        try:
+            docs = await asyncio.wait_for(task, timeout=timeout)
+            logger.info(f"[{user_id}] tool-flow: retrieval вернул {len(docs)} docs")
+            return docs
+        except asyncio.TimeoutError:
+            logger.warning(f"[{user_id}] tool-flow: retrieval timeout ({timeout}s)")
+            if not task.done():
+                task.cancel()
+            return []
+        except Exception as e:
+            logger.warning(f"[{user_id}] tool-flow: retrieval error: {e}")
+            return []
+
+    def _sanitize_tool_args(
+        self, tool_calls: list, question: str, user_id: str,
+    ) -> None:
+        """Sanitize email args (8B mangles addresses)."""
+        for tc in tool_calls:
+            keys = get_email_arg_keys(tc["name"])
+            if not keys:
+                continue
+            args = dict(tc.get("args") or {})
+            for key in keys:
+                original = args.get(key)
+                if not original:
                     continue
-                seen_urls.add(url)
-                attachments.append({
-                    "url": url,
-                    "title": d.metadata.get("title", ""),
-                    "source": d.metadata.get("source", ""),
-                })
+                cleaned = sanitize_mail_arg(original, user_query=question)
+                if cleaned and cleaned != original:
+                    logger.warning(
+                        f"[{user_id}] tool_call {tc['name']}.{key}: "
+                        f"{original!r} -> {cleaned!r}"
+                    )
+                    args[key] = cleaned
+            args["user_query"] = question
+            tc["args"] = args
 
-        llm_start = time.time()
-        full = ""
-        buffer = ""
-        ttft_seconds = 0.0
-        first_token_received = False
+    @staticmethod
+    def _prepare_tool_result_for_llm(
+        tc: dict, result: Any, *, has_rag: bool, user_id: str,
+    ) -> Any:
+        """
+        Подготовить tool_result для LLM.
 
-        if not self.llm_limiter.is_available():
-            yield {"type": "status", "text": "⏳ Ожидаю свободный слот LLM...\n"}
+        - Успех → как есть.
+        - Ошибка + есть RAG-контекст → нейтральный `{"status": "no_data"}`.
+          LLM не видит деталей ошибки, отвечает по [Контексту].
+        - Ошибка + нет RAG-контекста → оригинал. Пользователю нужна причина
+          («пользователь не найден, уточните email»).
+        """
+        if not isinstance(result, dict):
+            return result
+
+        is_error = "error" in result or result.get("status") == "error"
+        if not is_error:
+            return result
+
+        err_msg = str(result.get("error", "?"))[:200]
+        logger.warning(
+            f"[{user_id}] tool {tc['name']} error: {err_msg!r}"
+        )
+
+        if not has_rag:
+            # Нет RAG — оставляем ошибку: пользователю полезно знать причину
+            return result
+
+        # RAG есть — скрываем технические детали от LLM
+        return {
+            "status": "no_data",
+            "note": (
+                "Инструмент не вернул данных. "
+                "Используй [Контекст] для ответа; если данных нет и в контексте — "
+                "коротко скажи «информация недоступна», без технических подробностей."
+            ),
+        }
+
+
+    def _save_tool_hint(self, user_id: str, tool_calls: list) -> None:
+        """Save last tool_call hint for next turn."""
+        if not tool_calls:
+            return
+        try:
+            tc0 = tool_calls[0]
+            hint = format_tool_hint(tc0["name"], tc0.get("args") or {})
+            self.history_factory(user_id).set_last_tool_hint(hint)
+            logger.debug(f"[{user_id}] tool-flow: hint saved: {hint}")
+        except Exception as e:
+            logger.warning(f"[{user_id}] tool-flow: save hint failed: {e}")
+
+    async def _attach_rag_context(
+        self,
+        tool_messages: List[BaseMessage],
+        retrieval_docs: List[Document],
+        engine: ImagePlaceholderEngine,
+        hist: List[BaseMessage],
+        question: str,
+        user_id: str,
+    ) -> None:
+        """Append RAG context (with placeholders) if budget allows."""
+        if not retrieval_docs:
+            return
+
+        already_used = sum(count_msg_tokens(m, include_role=True) for m in tool_messages)
+        rag_budget = (
+            self.config.MAX_CONTEXT_TOKENS
+            - already_used
+            - self.config.RESERVED_FOR_COMPLETION
+        )
+        logger.info(
+            f"[{user_id}] tool-flow budget: already_used={already_used} tok, "
+            f"rag_budget={rag_budget} tok (max_context={self.config.MAX_CONTEXT_TOKENS}, "
+            f"completion_reserve={self.config.RESERVED_FOR_COMPLETION})"
+        )
+        log_prompt_stats(user_id, tool_messages, branch="tool-flow/pre-rag")
+
+        if rag_budget <= self.config.MIN_DOC_TOKEN:
+            logger.warning(
+                f"[{user_id}] tool-flow: RAG-контекст пропущен — "
+                f"rag_budget={rag_budget} ≤ MIN_DOC_TOKEN={self.config.MIN_DOC_TOKEN}"
+            )
+            return
 
         try:
-            async with self.llm_limiter.acquire(user_id=user_id):
-                async for chunk in self.models.llm.astream(tool_messages):
-                    content = chunk.content
-                    if content:
-                        if not first_token_received:
-                            ttft_seconds = time.time() - llm_start
-                            first_token_received = True
-                            logger.debug(
-                                f"[{user_id}] ⚡ [tool-flow] Первый токен за {ttft_seconds:.2f}с"
-                            )
-                        full += content
-                        buffer += content
-                        if len(buffer) > 50 or content in ".!?\n":
-                            yield {"type": "response", "text": buffer}
-                            buffer = ""
-            if buffer:
-                yield {"type": "response", "text": buffer}
-
-            # Сохраняем чистый ответ модели ДО прикрепления таблиц
-            llm_only_reply = full
-
-            # ── прикрепляем таблицы, собранные из тасок ДО стриминга ──
-            # attached_markdown получен в _run_with_tc_context (см. выше),
-            # pop_attachments_for_calls здесь не нужен.
-            if attached_markdown:
-                suffix = f"\n\n{attached_markdown}"
-                full += suffix
-                yield {"type": "response", "text": suffix}
-
-        except RateLimitExceeded as e:
-            if attached_markdown:
-                yield {"type": "response", "text": attached_markdown}
-            logger.warning(f"[{user_id}] Rate limit (tool-flow): {e}")
-            yield {"type": "error", "text": str(e)}
-            return
-        except Exception as e:
-            if attached_markdown:
-                yield {"type": "response", "text": attached_markdown}
-            logger.exception(f"[{user_id}] ❌ Генерация (tool-flow): {e}")
-            yield {"type": "error", "text": "Произошла ошибка при генерации ответа."}
-            return
-
-        if attachments:
-            # Уже в ответе (LLM сохранил ![](...) в тексте)? — не дублируем.
-            missing = [a for a in attachments if a.get("url") and a["url"] not in full]
-            if missing:
-                yield {"type": "attachments", "items": missing}
-            else:
+            docs_llm = engine.replace_urls(retrieval_docs)
+            if engine.placeholder_count:
                 logger.debug(
-                    "[%s] attachments: все %d URL уже в ответе — fallback не нужен",
-                    user_id, len(attachments),
+                    f"[{user_id}] tool-flow: {engine.placeholder_count} image URLs → placeholders"
                 )
 
-        if llm_only_reply.strip():
-            # generated_tokens — ТОЛЬКО то, что выдала LLM.
-            # attached_markdown (side-channel-таблица) генерится на сервере,
-            # в decode_tok/s она не входит — иначе метрика завышается в
-            # десятки раз (200-row таблица = ~10000 tok, а LLM-ответ = ~120 tok).
-            generated_tokens = count_tokens(llm_only_reply)
-            attachment_tokens = (
-                count_tokens(attached_markdown) if attached_markdown else 0
+            rag_context, _, _ = self.prompts.build_context(
+                docs_llm, hist, question, available_override=rag_budget,
             )
-            total_time = time.time() - start_time
-            gen_time = time.time() - llm_start
-            decode_time = max(gen_time - ttft_seconds, 0.001)
-            decode_tps = generated_tokens / decode_time
+            if not rag_context.strip():
+                logger.info(f"[{user_id}] tool-flow: RAG-контекст пуст")
+                return
 
+            tool_messages.append(SystemMessage(content=(
+                "Контекст из внутренних документов для ответа на часть вопроса, "
+                "НЕ покрытую инструментами:\n"
+                f"{rag_context}\n\n"
+                "★ Ответь на ВСЕ части вопроса: и ту, что покрыта ToolMessage, "
+                "и ту, что относится к этому контексту. "
+                "Значения из контекста (IP, модели, расположения) приводи полностью."
+            )))
             logger.info(
-                f"[{user_id}] 📊 TOOL-FLOW: {generated_tokens} tok "
-                f"(+{attachment_tokens} tok attach) | "
-                f"tools={[tc['name'] for tc in first_response.tool_calls]} | "
-                f"TTFT={ttft_seconds:.2f}s | decode={decode_time:.2f}s | "
-                f"decode_tok/s={decode_tps:.0f} | tool-flow={total_time:.2f}s"
+                f"[{user_id}] tool-flow: RAG-контекст добавлен "
+                f"({len(rag_context)} chars, ~{count_tokens(rag_context)} tok)"
             )
+        except Exception as e:
+            logger.warning(f"[{user_id}] tool-flow: не удалось построить RAG-контекст: {e}")
 
-            # try:
-            #     h = self.history_factory(user_id)
-            #     h.add_message(HumanMessage(content=question))
-            #     h.add_message(first_response)
-            #     for tc, result in zip(first_response.tool_calls, results):
-            #         h.add_message(ToolMessage(
-            #             content=json.dumps(result, ensure_ascii=False),
-            #             tool_call_id=tc["id"],
-            #         ))
-            #     h.add_message(AIMessage(content=full))
-            # except Exception as e:
-            #     logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
-            try:
-                h = self.history_factory(user_id)
-                h.add_message(HumanMessage(content=question))
-                # Не сохраняем ToolMessage в историю: полный JSON (до 2000 токенов)
-                # устаревает, дублирует AI-ответ и раздувает контекст.
-                # Если пользователь задаст follow-up — модель вызовет инструмент
-                # снова (0.5–1.7с), это дешевле, чем хранить 2000 токенов stale JSON.
-                # h.add_message(AIMessage(content=llm_only_reply))
-                h.add_message(AIMessage(content=self._strip_image_urls(llm_only_reply)))
-            except Exception as e:
-                logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
-
-        logger.debug(f"[{user_id}] 🎯 Tool-flow: {time.time() - start_time:.2f}с")
-
-    # ── Ветка B: RAG-flow ───────────────────────────────────────
+    # ── Branch B: RAG-flow ─────────────────────────────────────
 
     async def _rag_flow(
         self,
         question: str,
         user_id: str,
         hist: List[BaseMessage],
-        retrieval_task: "asyncio.Task[List[Document]]",
+        retrieval_task: asyncio.Task,
         start_time: float,
-        # preliminary_answer: str = "",
     ) -> AsyncIterator[dict]:
         yield {"type": "status", "text": "📚 Ищу документы...\n"}
 
@@ -611,27 +547,9 @@ class AnswerGenerator:
             yield {"type": "error", "text": "Ошибка при поиске документов."}
             return
 
-        # Follow-up retry: пустой retrieval + есть история
+        # Follow-up retry if retrieval empty and history exists
         if not docs and hist:
-            last_human = next(
-                (m.content for m in reversed(hist) if m.type == "human"),
-                None,
-            )
-            if last_human and last_human.strip() != question.strip():
-                combined = f"{last_human} {question}"
-                logger.info(
-                    f"[{user_id}] 🔁 follow-up retry: "
-                    f"'{last_human[:50]}…' + '{question[:50]}…'"
-                )
-                try:
-                    docs = await self.retriever(combined, user_id)
-                    logger.info(
-                        f"[{user_id}] 🔁 follow-up retry → docs={len(docs)}"
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"[{user_id}] follow-up retry failed: {e}"
-                    )
+            docs = await self._followup_retry(question, user_id, hist)
 
         if not docs:
             if self.config.MODE == "rag":
@@ -642,9 +560,18 @@ class AnswerGenerator:
 
         yield {"type": "status", "text": "✅ Документы найдены. Формирую ответ...\n"}
 
+        # Replace URLs with placeholders
+        engine = ImagePlaceholderEngine()
+        docs_llm = engine.replace_urls(docs)
+        if engine.placeholder_count:
+            logger.debug(
+                f"[{user_id}] rag-flow: {engine.placeholder_count} image URLs → placeholders"
+            )
+
+        # Build context
         try:
             context, truncated_history, history_summary = self.prompts.build_context(
-                docs, hist, question
+                docs_llm, hist, question,
             )
             logger.info(
                 f"[{user_id}] retrieval: docs={len(docs)}, "
@@ -672,67 +599,96 @@ class AnswerGenerator:
             history_summary=history_summary,
         )
 
-        # Собрать attachments (скриншоты) из retrieval-документов
-        attachments = []
-        seen_urls = set()
+        attachments = self._collect_attachments(docs)
+
+        log_prompt_stats(user_id, messages, branch="RAG")
+        log_full_messages(user_id, messages, branch="RAG")
+
+        async for chunk in self._stream_llm(
+            question=question,
+            messages=messages,
+            engine=engine,
+            attachments=attachments,
+            user_id=user_id,
+            start_time=start_time,
+            flow_label="RAG-FLOW",
+            yield_first_token_status=True,
+        ):
+            yield chunk
+
+    async def _followup_retry(
+        self, question: str, user_id: str, hist: List[BaseMessage],
+    ) -> List[Document]:
+        """Retry retrieval with combined (last_human + question)."""
+        last_human = next(
+            (m.content for m in reversed(hist) if m.type == "human"),
+            None,
+        )
+        if not last_human or last_human.strip() == question.strip():
+            return []
+
+        combined = f"{last_human} {question}"
+        logger.info(
+            f"[{user_id}] 🔁 follow-up retry: "
+            f"{last_human[:50]!r} + {question[:50]!r}"
+        )
+        try:
+            docs = await self.retriever(combined, user_id)
+            logger.info(f"[{user_id}] 🔁 follow-up retry → docs={len(docs)}")
+            return docs
+        except Exception as e:
+            logger.warning(f"[{user_id}] follow-up retry failed: {e}")
+            return []
+
+    def _collect_attachments(self, docs: List[Document]) -> List[Dict[str, str]]:
+        """Collect unique image attachments from docs."""
+        attachments: List[Dict[str, str]] = []
+        seen: set = set()
         for d in docs:
             for url in d.metadata.get("image_urls", []) or []:
-                if url in seen_urls:
+                if url in seen:
                     continue
-                seen_urls.add(url)
+                seen.add(url)
                 attachments.append({
                     "url": url,
                     "title": d.metadata.get("title", ""),
                     "source": d.metadata.get("source", ""),
                 })
+        return attachments
 
-        # Если tool-check сгенерировал осмысленный ответ, но без tool_calls —
-        # используем его как «черновик», на который опирается основная LLM.
+    # ── Shared LLM streaming pipeline ──────────────────────────
 
-        # if preliminary_answer and len(preliminary_answer) >= 30:
-        #     # ВАЖНО: это НЕ «факты». Роутер не проверял данные инструментом
-        #     # и не смотрел в [Контекст]. Это свободный текст 8B-модели,
-        #     # который может содержать выдуманные IP/hostname/модели.
-        #     # Использовать как черновик только для структуры/переформулировки,
-        #     # не как источник конкретных значений.
-        #     messages.insert(-1, SystemMessage(content=(
-        #         "Черновик от роутера (НЕ факты, НЕ проверено):\n"
-        #         f"{preliminary_answer}\n\n"
-        #         "Используй только для понимания структуры ответа. IP/hostname/"
-        #         "модели/числа бери ТОЛЬКО из [Контекста] или ToolMessage. "
-        #         "Противоречие — прав [Контекст]."
-        #     )))
-        #     logger.info(
-        #         "[%s] rag-flow: preliminary_answer добавлен (%d chars)",
-        #         user_id, len(preliminary_answer),
-        #     )
+    async def _stream_llm(
+        self,
+        *,
+        question: str,
+        messages: List[BaseMessage],
+        engine: ImagePlaceholderEngine,
+        attachments: List[Dict[str, str]],
+        user_id: str,
+        start_time: float,
+        flow_label: str,
+        yield_first_token_status: bool = False,
+        attached_markdown: Optional[str] = None,
+        extra_metrics: Optional[Dict[str, Any]] = None,
+    ) -> AsyncIterator[dict]:
+        """
+        Shared streaming pipeline:
+          1. Stream tokens, expanding placeholders in-flight
+          2. Yield response chunks (with buffer batching)
+          3. Expand full text, log metrics
+          4. Save history (image URLs stripped)
+          5. Yield attachments fallback if LLM dropped images inline
 
-
-        # _has_context = bool(context and context.strip())
-        # _allow_preliminary = _has_context or self.config.MODE == "llm_only"
-        #
-        # if preliminary_answer and len(preliminary_answer) >= 30:
-        #     if not _allow_preliminary:
-        #         logger.warning(
-        #             "[%s] rag-flow: preliminary отброшен — retrieval пуст, "
-        #             "tool_call роутер не сделал. Вероятная галлюцинация по аналогии.",
-        #             user_id,
-        #         )
-        #     else:
-        #         messages.insert(-1, SystemMessage(content=(
-        #             "Черновик от роутера (НЕ факты):\n"
-        #             f"{preliminary_answer}\n\n"
-        #             "Используй для структуры. Значения — только из [Контекста]/ToolMessage."
-        #         )))
-
-        log_prompt_stats(user_id, messages, branch="RAG")
-        log_full_messages(user_id, messages, branch="RAG")
-
+        `attached_markdown` — tool-flow side-channel (tables), appended after main content,
+        NOT saved to history.
+        """
         llm_start = time.time()
         full = ""
         buffer = ""
-        ttft_seconds = 0.0
-        first_token_received = False
+        ttft = 0.0
+        first_token = False
+        pending = ""
 
         if not self.llm_limiter.is_available():
             yield {"type": "status", "text": "⏳ Ожидаю свободный слот LLM...\n"}
@@ -740,62 +696,115 @@ class AnswerGenerator:
         try:
             async with self.llm_limiter.acquire(user_id=user_id):
                 async for chunk in self.models.llm.astream(messages):
-                    if content := chunk.content:
-                        if not first_token_received:
-                            ttft_seconds = time.time() - llm_start
-                            first_token_received = True
-                            logger.debug(
-                                f"[{user_id}] ⚡ Первый токен за {ttft_seconds:.2f}с"
-                            )
+                    content = chunk.content
+                    if not content:
+                        continue
+
+                    if not first_token:
+                        ttft = time.time() - llm_start
+                        first_token = True
+                        logger.debug(
+                            f"[{user_id}] ⚡ [{flow_label}] Первый токен за {ttft:.2f}с"
+                        )
+                        if yield_first_token_status:
                             yield {"type": "status", "text": "🧠 Генерирую ответ...\n"}
-                        full += content
-                        buffer += content
-                        if len(buffer) > 50 or content in ".!?\n":
+
+                    full += content
+                    out, pending = engine.expand_streaming(pending + content)
+                    if out:
+                        buffer += out
+                        if len(buffer) > 50 or any(c in out for c in ".!?\n"):
                             yield {"type": "response", "text": buffer}
                             buffer = ""
-            if buffer:
-                yield {"type": "response", "text": buffer}
+
+                if buffer:
+                    yield {"type": "response", "text": buffer}
+
+                if pending:
+                    yield {"type": "response", "text": engine.expand(pending)}
+
         except RateLimitExceeded as e:
-            logger.warning(f"[{user_id}] Rate limit: {e}")
+            if attached_markdown:
+                yield {"type": "response", "text": attached_markdown}
+            logger.warning(f"[{user_id}] Rate limit ({flow_label}): {e}")
             yield {"type": "error", "text": str(e)}
             return
+
         except Exception as e:
-            logger.exception(f"[{user_id}] ❌ Ошибка генерации: {e}")
+            if attached_markdown:
+                yield {"type": "response", "text": attached_markdown}
+            logger.exception(f"[{user_id}] ❌ Генерация ({flow_label}): {e}")
             yield {"type": "error", "text": "Произошла ошибка при генерации ответа."}
             return
 
-        if full.strip():
-            generated_tokens = count_tokens(full)
-            total_time = time.time() - start_time
-            gen_time = time.time() - llm_start
-            decode_time = max(gen_time - ttft_seconds, 0.001)
-            decode_tps = generated_tokens / decode_time
-            total_tps = generated_tokens / gen_time
+        # Finalize: expand placeholders in full
+        full = engine.expand(full)
+        llm_only_reply = full
 
-            logger.info(
-                f"[{user_id}] 📊 RAG-FLOW: {generated_tokens} tok | "
-                f"TTFT={ttft_seconds:.2f}s | decode={decode_time:.2f}s | "
-                f"decode_tok/s={decode_tps:.0f} | total_tok/s={total_tps:.0f} | "
-                f"RAG-flow={total_time:.2f}s | chars={len(full)}"
+        # Append attached markdown (tool-flow) — not saved to history
+        if attached_markdown:
+            suffix = f"\n\n{attached_markdown}"
+            full += suffix
+            yield {"type": "response", "text": suffix}
+
+        # Metrics + history
+        if llm_only_reply.strip():
+            self._log_metrics(
+                user_id, flow_label, llm_only_reply, attached_markdown,
+                ttft, llm_start, start_time, extra_metrics=extra_metrics,
             )
+            self._save_history(user_id, question, llm_only_reply)
 
-            try:
-                h = self.history_factory(user_id)
-                h.add_message(HumanMessage(content=question))
-                # h.add_message(AIMessage(content=full))
-                h.add_message(AIMessage(content=self._strip_image_urls(full)))
-            except Exception as e:
-                logger.exception(f"[{user_id}] ❌ Ошибка сохранения: {e}")
-
+        # Attachments fallback (if LLM dropped images inline)
         if attachments:
-            # Уже в ответе (LLM сохранил ![](...) в тексте)? — не дублируем.
-            missing = [a for a in attachments if a.get("url") and a["url"] not in full]
+            missing = engine.missing_attachments(attachments, full)
             if missing:
                 yield {"type": "attachments", "items": missing}
             else:
                 logger.debug(
-                    "[%s] attachments: все %d URL уже в ответе — fallback не нужен",
-                    user_id, len(attachments),
+                    f"[{user_id}] {flow_label}: attachments — "
+                    f"все {len(attachments)} уже inline или из неиспользованных источников"
                 )
 
-        logger.debug(f"[{user_id}] 🎯 RAG-flow: {time.time() - start_time:.2f}с")
+        logger.debug(f"[{user_id}] 🎯 {flow_label}: {time.time() - start_time:.2f}с")
+
+    def _log_metrics(
+        self,
+        user_id: str,
+        flow_label: str,
+        llm_only_reply: str,
+        attached_markdown: Optional[str],
+        ttft: float,
+        llm_start: float,
+        start_time: float,
+        extra_metrics: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Log streaming metrics in unified format."""
+        generated_tokens = count_tokens(llm_only_reply)
+        attachment_tokens = count_tokens(attached_markdown) if attached_markdown else 0
+        gen_time = time.time() - llm_start
+        decode_time = max(gen_time - ttft, 0.001)
+        decode_tps = generated_tokens / decode_time
+        total_time = time.time() - start_time
+
+        parts = [f"{generated_tokens} tok"]
+        if attachment_tokens:
+            parts.append(f"+{attachment_tokens} tok attach")
+        if extra_metrics:
+            for k, v in extra_metrics.items():
+                parts.append(f"{k}={v}")
+        parts.append(f"TTFT={ttft:.2f}s")
+        parts.append(f"decode={decode_time:.2f}s")
+        parts.append(f"decode_tok/s={decode_tps:.0f}")
+        parts.append(f"{flow_label.lower()}={total_time:.2f}s")
+
+        logger.info(f"[{user_id}] 📊 {flow_label}: " + " | ".join(parts))
+
+    def _save_history(self, user_id: str, question: str, reply: str) -> None:
+        """Save Q/A pair to history (image URLs stripped)."""
+        try:
+            h = self.history_factory(user_id)
+            h.add_message(HumanMessage(content=question))
+            h.add_message(AIMessage(content=ImagePlaceholderEngine.strip_urls(reply)))
+        except Exception as e:
+            logger.exception(f"[{user_id}] ❌ Ошибка сохранения истории: {e}")
