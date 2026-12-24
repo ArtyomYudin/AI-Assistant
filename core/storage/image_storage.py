@@ -42,11 +42,14 @@ class ImageStorage(ABC):
 
     @abstractmethod
     def save(self, rel_path: str, data: bytes) -> str:
-        """Сохраняет файл, возвращает публичный URL."""
+        """
+        Сохраняет файл, возвращает нормализованный rel_path (без ведущего /).
+        Полный URL собирается отдельно через build_image_url(rel_path, config).
+        """
 
     @abstractmethod
     def get_url(self, rel_path: str) -> str:
-        """Возвращает публичный URL для rel_path (без проверки существования)."""
+        """Полный URL для rel_path (для превью / отладки; не используется в индексации)."""
 
     @abstractmethod
     def delete(self, rel_path: str) -> None:
@@ -71,10 +74,15 @@ class LocalImageStorage(ImageStorage):
         self.url_prefix = url_prefix.rstrip("/")
 
     def save(self, rel_path: str, data: bytes) -> str:
-        full_path = self.base_dir / rel_path.lstrip("/")
+        """
+        Сохраняет файл, возвращает нормализованный rel_path (без ведущего /).
+        В Milvus идёт именно он; полный URL собирается при чтении.
+        """
+        clean = rel_path.lstrip("/")
+        full_path = self.base_dir / clean
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_bytes(data)
-        return self.get_url(rel_path)
+        return clean
 
     def get_url(self, rel_path: str) -> str:
         clean = rel_path.lstrip("/")

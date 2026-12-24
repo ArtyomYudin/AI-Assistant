@@ -42,6 +42,47 @@ def require_index_admin(user_id: str = Depends(get_current_user)) -> str:
     return user_id
 
 
+# ─── Static images mount ─────────────────────────────────────
+# Точка монтирования = STATIC_IMAGES_URL_PREFIX (из env).
+# Директория = STATIC_IMAGES_DIR (из env).
+# Примеры (без пересборки образа — только restart):
+#   URL_PREFIX=/static/images         → mount /static/images
+#   URL_PREFIX=/ask/static/images     → mount /ask/static/images
+#   URL_PREFIX=/attachments           → mount /attachments
+#   URL_PREFIX=/api/v1/images         → mount /api/v1/images
+#
+# URL'ы в Milvus — относительные (rel_path). Полный URL собирается
+# при чтении через build_image_url(), так что смена префикса = только
+# restart rag-api + обновление env. Переиндексация не нужна.
+
+def _normalize_mount_path(prefix: str) -> str:
+    """Нормализация: leading /, no trailing, no double slashes."""
+    p = (prefix or "/static/images").strip("/")
+    while "//" in p:
+        p = p.replace("//", "/")
+    return "/" + p if p else "/static/images"
+
+
+def _mount_static_images(app, cfg) -> None:
+    mount_path = _normalize_mount_path(cfg.STATIC_IMAGES_URL_PREFIX)
+    images_dir = (Path(cfg.PROJECT_ROOT) / cfg.STATIC_IMAGES_DIR).resolve()
+
+    if not images_dir.exists():
+        logger.warning(
+            "⚠️ STATIC_IMAGES_DIR=%s не существует — статика не смонтирована. "
+            "Проверьте volume в docker-compose.",
+            images_dir,
+        )
+        return
+
+    app.mount(
+        mount_path,
+        StaticFiles(directory=str(images_dir)),
+        name="static-images",
+    )
+    logger.info("📁 Static images mounted: %s → %s", images_dir, mount_path)
+
+
 # ─── Lifespan ────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -78,16 +119,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_static_dir = Path(cfg.PROJECT_ROOT) / "static"
-if _static_dir.exists():
-    app.mount("/static", StaticFiles(directory=str(_static_dir)), name="static")
-    logger.info("📁 Static mounted: %s → /static", _static_dir)
-else:
-    logger.warning(
-        "⚠️ Директория static не найдена (%s) — скриншоты не будут раздаваться. "
-        "Проверьте STATIC_IMAGES_DIR в .env.",
-        _static_dir,
-    )
+_mount_static_images(app, cfg)
 
 # ─── Публичный /health ───────────────────────────────────────
 @app.get("/health")

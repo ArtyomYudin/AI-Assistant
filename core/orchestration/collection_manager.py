@@ -36,7 +36,11 @@ import numpy as np
 from langchain_core.documents import Document
 
 from config.rag_config import RAGConfig
-from core.common.text import parse_image_urls
+from core.common.text import (
+    parse_image_urls,
+    build_image_url,
+    replace_image_rel_paths_in_text,
+)
 from core.models.model_provider import ModelProvider
 from core.storage.milvus_manager import MilvusManager
 from core.ingestion.document_indexer import DocumentIndexer
@@ -420,17 +424,27 @@ class CollectionManager:
                     continue
                 if h:
                     seen_hashes.add(h)
+                    
+                page_content = hit.get("text", "")
+                page_content = replace_image_rel_paths_in_text(
+                    page_content, self.config
+                )
+                hit_urls = parse_image_urls(hit.get("image_url", ""))
+                full_urls = [
+                    build_image_url(u, self.config) for u in hit_urls if u
+                ]
+
                 expanded.append(Document(
-                    page_content=hit.get("text", ""),
+                    page_content=page_content,
                     metadata={
                         "title": hit.get("title", ""),
                         "source": src,
                         "hash": h,
                         "bm25_text": hit.get("bm25_text"),
-                        "image_urls": parse_image_urls(hit.get("image_url", "")),
+                        "image_urls": full_urls,
                         "collection": collection,
                         "score": top_score,
-                        "chunk_index": hit.get("chunk_index", 999),  # ★
+                        "chunk_index": hit.get("chunk_index", 999),
                         "expanded": True,
                     },
                 ))
@@ -524,6 +538,23 @@ class CollectionManager:
             for cname in existing
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        # ── Подмена rel_path → full URL для картинок ─────────────
+        # В Milvus хранится rel_path (например `outlook_test/abc.png`).
+        # Здесь собираем полный URL с учётом STATIC_IMAGES_BASE_URL
+        # и STATIC_IMAGES_URL_PREFIX из конфига. Смена префикса/домена
+        # не требует переиндексации.
+        for docs in results:
+            if isinstance(docs, Exception) or not docs:
+                continue
+            for doc in docs:
+                doc.page_content = replace_image_rel_paths_in_text(
+                    doc.page_content, self.config
+                )
+                urls = doc.metadata.get("image_urls", []) or []
+                doc.metadata["image_urls"] = [
+                    build_image_url(u, self.config) for u in urls if u
+                ]
 
         # Per-collection relative threshold
         merged: List[Document] = []

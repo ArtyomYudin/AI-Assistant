@@ -47,6 +47,9 @@ _embed_last_attempt = 0.0
 EMBED_RETRY_INTERVAL = 86400.0
 
 
+_IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+
+
 def _resolve_model_path() -> Optional[str]:
     """
     Определяет путь к папке модели по приоритету:
@@ -357,3 +360,47 @@ def parse_image_urls(raw) -> List[str]:
             pass
     # Legacy: одиночный URL (не JSON)
     return [s]
+
+
+def build_image_url(rel_path: str, config) -> str:
+    """
+    Собирает полный URL из относительного пути (rel_path) и конфига.
+
+    - Если rel_path уже абсолютный (http://, https://, /...) — возвращается как есть
+      (обратная совместимость со старыми данными, где в Milvus уже лежали
+      URL вида /static/images/...)
+    - Если STATIC_IMAGES_BASE_URL задан → {base_url}/{url_prefix}/{rel_path}
+    - Иначе → /{url_prefix}/{rel_path} (относительный URL, работает через nginx
+      или если STATIC_IMAGES_BASE_URL не нужен)
+    """
+    if not rel_path:
+        return ""
+    p = rel_path.strip()
+    if p.startswith(("http://", "https://", "/")):
+        return p
+
+    base = (getattr(config, "STATIC_IMAGES_BASE_URL", "") or "").rstrip("/")
+    prefix = (getattr(config, "STATIC_IMAGES_URL_PREFIX", "/static/images") or "/static/images").strip("/")
+    p = p.lstrip("/")
+
+    if base:
+        return f"{base}/{prefix}/{p}" if prefix else f"{base}/{p}"
+    return f"/{prefix}/{p}" if prefix else f"/{p}"
+
+
+def replace_image_rel_paths_in_text(text: str, config) -> str:
+    """
+    В markdown-тексте заменяет относительные пути в `![alt](rel_path)` на полные URL.
+    Абсолютные (начинающиеся с http://, https://, /) — не трогает.
+    """
+    if not text:
+        return text
+
+    def _repl(m: re.Match) -> str:
+        alt, ref = m.group(1), m.group(2)
+        if ref.startswith(("http://", "https://", "/")):
+            return m.group(0)  # уже абсолютный — не трогаем
+        full = build_image_url(ref, config)
+        return f"![{alt}]({full})"
+
+    return _IMG_RE.sub(_repl, text)

@@ -83,27 +83,24 @@ def _load_docx_via_docling(
 
         def _replace(match: re.Match) -> str:
             alt, ref = match.group(1), match.group(2)
-            # ref может быть "artifacts/image_1.png" или "./artifacts/image_1.png"
             img_file = (tmp_dir / ref).resolve()
             if not img_file.exists():
                 logger.warning("Docling: картинка не найдена: %s", img_file)
-                return match.group(0)  # оставить как есть
+                return match.group(0)
 
-            # Уникальное имя: basename файла (image_1.png)
-            # Путь в storage: <collection_dir>/<doc_stem>/<basename>
-            # rel_storage_path = (rel_doc_dir / img_file.name).as_posix()
-            name_hash = hashlib.sha1(img_file.name.encode()).hexdigest()[:8]
-            rel_storage_path = (rel_doc_dir / f"{name_hash}_{img_file.name}").as_posix()
+            rel_storage_path = (rel_doc_dir / img_file.name).as_posix()
 
             try:
-                url = storage.save(rel_storage_path, img_file.read_bytes())
+                saved_rel = storage.save(rel_storage_path, img_file.read_bytes())
             except Exception as e:
                 logger.exception("Не удалось сохранить картинку %s: %s", img_file, e)
                 return match.group(0)
 
-            if url not in image_urls:
-                image_urls.append(url)
-            return f"![{alt}]({url})"
+            if saved_rel not in image_urls:
+                image_urls.append(saved_rel)
+            # В page_content — rel_path (без префикса). Полный URL собирается
+            # при чтении в CollectionManager (build_image_url).
+            return f"![{alt}]({saved_rel})"
 
         markdown_with_urls = _IMG_REF_PATTERN.sub(_replace, markdown)
 
@@ -115,11 +112,8 @@ def _load_docx_via_docling(
             },
         )
         logger.info(
-            "DOCX %s → %d tokens (%d chars), %d изображений (storage=%s)",
-            path.name,
-            count_embed_tokens(markdown_with_urls),
-            len(markdown_with_urls),
-            len(image_urls),
+            "DOCX %s → %d chars, %d изображений (storage=%s, rel_paths)",
+            path.name, len(markdown_with_urls), len(image_urls),
             type(storage).__name__,
         )
         return doc

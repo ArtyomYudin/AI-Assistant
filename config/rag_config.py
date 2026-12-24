@@ -205,7 +205,8 @@ class RAGConfig(BaseSettings):
 
     # Local backend
     STATIC_IMAGES_DIR: str = os.getenv("STATIC_IMAGES_DIR", "static/images")
-    STATIC_IMAGES_URL_PREFIX: str = os.getenv("STATIC_IMAGES_URL_PREFIX", "/static/images")
+    STATIC_IMAGES_URL_PREFIX: str = os.getenv("STATIC_IMAGES_URL_PREFIX", "/ask/static/images")
+    STATIC_IMAGES_BASE_URL: str = os.getenv("STATIC_IMAGES_BASE_URL", "")
 
     # S3 backend (не используются при backend=local; на будущее)
     S3_IMAGES_BUCKET: str = os.getenv("S3_IMAGES_BUCKET", "")
@@ -214,7 +215,6 @@ class RAGConfig(BaseSettings):
     S3_IMAGES_SECRET_KEY: str = os.getenv("S3_IMAGES_SECRET_KEY", "")
     S3_IMAGES_URL_PREFIX: str = os.getenv("S3_IMAGES_URL_PREFIX", "")
 
-    STATIC_IMAGES_BASE_URL: str = os.getenv("STATIC_IMAGES_BASE_URL", "")
 
     # PROMPTS
     QA_PROMPT_RAG_SYSTEM: str = (
