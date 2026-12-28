@@ -131,7 +131,7 @@ EXCHANGE_MAILBOX_TOOL = [
                         ),
                     },
                 },
-                "required": ["user_identifier", "query_type"],
+                "required": ["query_type"],
             },
         },
     }

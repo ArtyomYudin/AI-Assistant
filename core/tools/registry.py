@@ -60,6 +60,7 @@ class ToolArgMeta:
     """
     email_args: Tuple[str, ...] = ()
     subject_args: Tuple[str, ...] = ()
+    accepts_user_query: bool = False
 
 
 # Метаданные per-tool. Tool'ы без специальных args — не указываются.
@@ -68,8 +69,10 @@ TOOL_META: dict[str, ToolArgMeta] = {
     "check_mail_logs": ToolArgMeta(
         email_args=("sender", "recipient"),
         subject_args=("sender", "recipient"),
+        accepts_user_query=True,
     ),
     "get_exchange_mailbox_info": ToolArgMeta(
+        email_args=("user_identifier",),   # email нормализуется, ФИО пройдёт как есть
         subject_args=("user_identifier",),
     ),
 }
@@ -85,3 +88,8 @@ def get_subject_arg_keys(tool_name: str) -> Tuple[str, ...]:
     """Args с субъектными значениями для валидации."""
     meta = TOOL_META.get(tool_name)
     return meta.subject_args if meta else ()
+
+
+def tool_accepts_user_query(tool_name: str) -> bool:
+    meta = TOOL_META.get(tool_name)
+    return meta.accepts_user_query if meta else False

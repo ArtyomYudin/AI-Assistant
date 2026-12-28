@@ -116,6 +116,7 @@ GATEWAY_STATUS_TOOL = [
                             "trusted_networks",
                             "services_health",
                         ],
+                        "default": "services_health",
                         "description": (
                             "Метрика:\n"
                             "• queue_size — сколько писем висит в очереди шлюза сейчас (затор/очередь)\n"
