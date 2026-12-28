@@ -47,6 +47,33 @@ _PLACEHOLDER_OPEN = "!["    # short marker — handles split across chunks
 _PLACEHOLDER_CLOSE = "]"
 _MAX_PENDING = 100          # cap for unclosed placeholder pending buffer (chars)
 
+# Все возможные частичные префиксы плейсхолдера.
+# `!?[IMG_\d+]` → префикс может начаться с `!` или `[`, и продолжаться
+# до полной последовательности `![IMG_`.
+_PARTIAL_PREFIXES = (
+    "!", "![", "![I", "![IM", "![IMG", "![IMG_",
+    "[", "[I", "[IM", "[IMG", "[IMG_",
+)
+_EMPTY_IMG_RE = re.compile(r"!\[\s*\]\(?\s*\)?")  # ![] или ![]()
+
+
+
+def _clean_empty_images(text: str) -> str:
+    """Убирает пустой markdown-маркер ![](url) / ![] / ![]() — от LLM-галлюцинаций."""
+    if not text or "![" not in text:
+        return text
+    return _EMPTY_IMG_RE.sub("", text)
+
+
+def _partial_prefix_len(text: str) -> int:
+    """Длина самого длинного суффикса text, который может стать частью `![IMG_N]`."""
+    max_len = min(len(text), len("![IMG_"))
+    for length in range(max_len, 0, -1):
+        if text[-length:] in _PARTIAL_PREFIXES:
+            return length
+    return 0
+
+
 
 class ImagePlaceholderEngine:
     """
@@ -108,39 +135,48 @@ class ImagePlaceholderEngine:
             return f"![{info['alt']}]({info['url']})"
         return _PLACEHOLDER_RE.sub(_replace, text)
 
-    def expand_streaming(self, pending: str) -> Tuple[str, str]:
+    def expand_streaming(self, pending: str) -> tuple[str, str]:
         """
-        Streaming-safe expansion. Returns (safe_output, new_pending).
+        Expand complete placeholders in `pending`. **Hold tail** that could
+        become a placeholder in the next chunk (e.g. `![` or `[IMG`).
 
-        Handles placeholders split across chunk boundaries:
-        - complete placeholders → expanded
-        - incomplete → buffered in pending for next chunk
-        - plain text → flushed immediately
+        This is critical for token-by-token streaming: LLM often emits `!`
+        and `[IMG_0]` in different chunks. Without holding the partial
+        prefix, we flush `!` immediately and the placeholder doesn't match.
         """
         out = ""
         while pending:
-            idx = pending.find(_PLACEHOLDER_OPEN)
+            idx = pending.find(_PLACEHOLDER_OPEN)  # _PLACEHOLDER_OPEN = "[IMG_"
+
             if idx == -1:
-                out += pending
-                pending = ""
-                break
-
-            if idx > 0:
-                out += pending[:idx]
-                pending = pending[idx:]
-
-            close = pending.find(_PLACEHOLDER_CLOSE, len(_PLACEHOLDER_OPEN))
-            if close == -1:
-                # Not closed in this chunk — keep buffered (up to limit)
-                if len(pending) > _MAX_PENDING:
+                # Полного префикса нет — держим partial tail
+                hold = _partial_prefix_len(pending)
+                if hold > 0:
+                    out += pending[:-hold]
+                    pending = pending[-hold:]
+                else:
                     out += pending
                     pending = ""
                 break
 
-            candidate = pending[: close + 1]
-            m = _PLACEHOLDER_RE.fullmatch(candidate)
+            # Есть [IMG_ — захватываем предшествующий `!` если он рядом
+            start = idx - 1 if idx > 0 and pending[idx - 1] == "!" else idx
+            if start > 0:
+                out += pending[:start]
+                pending = pending[start:]
+
+            # Ищем закрывающий `]`
+            close = pending.find(_PLACEHOLDER_CLOSE)  # "]"
+            if close == -1:
+                # Плейсхолдер не закрыт в этом chunk — держим до следующего
+                if len(pending) > _MAX_PENDING:  # safety cap (100)
+                    out += pending
+                    pending = ""
+                break
+
+            candidate = pending[:close + 1]
+            m = _PLACEHOLDER_RE.fullmatch(candidate)  # !?\[IMG_(\d+)\]
             if not m:
-                # Not a placeholder — flush as plain text
                 out += candidate
                 pending = pending[close + 1:]
                 continue
@@ -149,7 +185,7 @@ class ImagePlaceholderEngine:
             if info:
                 out += f"![{info['alt']}]({info['url']})"
             else:
-                out += candidate
+                out += candidate  # неизвестный idx — оставляем как есть
             pending = pending[close + 1:]
 
         return out, pending
@@ -192,12 +228,21 @@ class ImagePlaceholderEngine:
 
     # ── Strip (history — no URLs) ─────────────────────────────
 
+    # @staticmethod
+    # def strip_urls(text: str) -> str:
+    #     """Replace ![alt](url) → [alt] or [скриншот] — for LLM history."""
+    #     def _replace(m: re.Match) -> str:
+    #         alt = (m.group(1) or "").strip()
+    #         if alt and alt.lower() not in ("image", "img"):
+    #             return f"[{alt}]"
+    #         return "[скриншот]"
+    #     return _IMG_RE.sub(_replace, text)
+
     @staticmethod
     def strip_urls(text: str) -> str:
-        """Replace ![alt](url) → [alt] or [скриншот] — for LLM history."""
-        def _replace(m: re.Match) -> str:
-            alt = (m.group(1) or "").strip()
-            if alt and alt.lower() not in ("image", "img"):
-                return f"[{alt}]"
-            return "[скриншот]"
-        return _IMG_RE.sub(_replace, text)
+        """Убрать все маркеры картинок из текста — для истории LLM."""
+        out = _IMG_RE.sub("", text)  # ![alt](url) → ""
+        out = _PLACEHOLDER_RE.sub("", out)  # ![IMG_N] / [IMG_N] → ""
+        # схлопнуть лишние пустые строки (от удалённых картинок)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        return out.strip()
