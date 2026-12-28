@@ -15,7 +15,7 @@
 # limitations under the License.
 
 """
-Validation for tool_call arguments before invocation.
+Validation and normalization for tool_call arguments before invocation.
 
 Context: 8B model (tool_check router) sometimes "substitutes" words from
 the user's answer (e.g. "личный", "общий", "да") as `user_identifier` or
@@ -36,6 +36,7 @@ _SURNAME_SUFFIX_RE = re.compile(
     r"(ов|ев|ёв|ин|ын|ский|цкий|ой|ая|ых|их|ова|ева|ина|ына)$",
     re.IGNORECASE,
 )
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
 # Known non-subject words (answers to RAG clarifications, common verbs)
 _NOT_SUBJECT_WORDS = {
@@ -69,11 +70,11 @@ def looks_like_subject(value: str) -> bool:
 
 def find_invalid_subject(tool_calls: List[dict]) -> Optional[tuple]:
     """
-    Возвращает (tool_name, arg_key, value) первого невалидного субъекта
-    среди tool_calls или None если все валидны.
+    Возвращает (tool_name, arg_key, value) первого невалидного субъекта,
+    или None если все валидны.
 
-    Валидируются только args из TOOL_META[tool_name].subject_args.
-    Tools без subject_args — пропускаются.
+    Пустое значение тоже невалидно: tool без субъекта вернёт «не найден»
+    → шум в ответе. Router должен был либо уточнить, либо не вызывать tool.
     """
     for tc in tool_calls:
         name = tc.get("name", "")
@@ -83,6 +84,39 @@ def find_invalid_subject(tool_calls: List[dict]) -> Optional[tuple]:
         args = tc.get("args") or {}
         for key in keys:
             val = args.get(key)
-            if val and not looks_like_subject(str(val)):
+            if not val:
+                return (name, key, "")
+            if not looks_like_subject(str(val)):
                 return (name, key, str(val))
     return None
+
+
+def is_truncated_json(content: str) -> bool:
+    """
+    True если content похож на обрезанный JSON (router не дописал tool_call).
+
+    Признаки: начинается с `{` или `[`, но не заканчивается на `}` / `]`.
+    Используется в _dispatch для более точной диагностики.
+    """
+    if not content:
+        return False
+    c = content.strip()
+    return c.startswith(("{", "[")) and not c.endswith(("}", "]"))
+
+
+def normalize_fio(value: str) -> str:
+    """
+    Title Case для ФИО: 'иванов иван' → 'Иванов Иван'.
+
+    Не трогает:
+      - значения без кириллицы (email, логины)
+      - значения с точкой (инициалы: 'Иванов И.' — оставить как есть)
+    """
+    if not value:
+        return value
+    if not _CYRILLIC_RE.search(value):
+        return value
+    v = " ".join(value.strip().split())
+    if "." in v:
+        return v
+    return " ".join(w.capitalize() if w else w for w in v.split())

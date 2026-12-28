@@ -38,8 +38,17 @@ from core.tools.executor import ToolExecutor
 from core.common.text import count_tokens, count_msg_tokens, truncate_text_by_tokens
 from core.tools.hints import format_tool_hint
 from core.tools.shared.email_sanitizer import sanitize_mail_arg
-from core.tools.arg_validation import find_invalid_subject
-from core.tools.registry import get_email_arg_keys
+from core.tools.arg_validation import (
+    find_invalid_subject,
+    is_truncated_json,
+    normalize_fio,
+)
+from core.tools.registry import (
+    get_email_arg_keys,
+    get_subject_arg_keys,
+    tool_accepts_user_query,
+)
+from core.orchestration.followup import is_followup, build_followup_context
 
 logger = logging.getLogger(__name__)
 
@@ -173,11 +182,17 @@ class AnswerGenerator:
             yield {"type": "response", "text": content}
             return
 
-        # Branch C: content is noise (rejection), fall through to RAG
+        # Branch C: content is noise (rejection) or truncated JSON, fall through to RAG
         if content:
-            logger.warning(
-                f"[{user_id}] tool-check content без '?': {content[:80]!r}. Отброшен → RAG."
-            )
+            if is_truncated_json(content):
+                logger.warning(
+                    f"[{user_id}] tool-check вернул обрезанный JSON "
+                    f"(max_tokens?): {content[:80]!r} → RAG"
+                )
+            else:
+                logger.warning(
+                    f"[{user_id}] tool-check content без '?': {content[:80]!r}. Отброшен → RAG."
+                )
 
         async for chunk in self._rag_flow(
             question, user_id, hist, retrieval_task, start_time,
@@ -225,35 +240,27 @@ class AnswerGenerator:
                 "Для нового субъекта возьми ФИО/email из текущего вопроса."
             )))
 
-        # History + clarification context
-        if hist:
-            try:
-                truncated_hist = self.prompts.truncate_history_safe(
-                    hist, self.config.MAX_TOOL_HISTORY_TOKENS,
-                )
-            except Exception as e:
-                logger.warning(f"[{user_id}] truncate_history_safe failed: {e}")
-                truncated_hist = []
-
-            last_ai_text = self._last_ai_text(hist)
-
-            if last_ai_text.endswith("?"):
+        # History + structured follow-up context
+        if hist and is_followup(question, hist):
+            # Follow-up: 3 строки структурированного контекста.
+            # Это всё, что router'у нужно знать о предыдущем ходе.
+            followup_ctx = build_followup_context(hist, question)
+            if followup_ctx:
+                logger.debug(f"[{user_id}] follow-up: answering clarification")
                 tool_messages.append(SystemMessage(content=(
-                    "★ Пользователь сейчас отвечает на уточнение, которое было "
-                    "задано в предыдущем AI-сообщении:\n"
-                    f"  {last_ai_text[:400]}\n\n"
-                    "Пересмотри историю целиком:\n"
-                    "• Если ИСХОДНЫЙ вопрос требовал инструмент, и уточнение было "
-                    "про отсутствующий параметр (email / ФИО / логин / период), "
-                    "а пользователь сейчас его дал — вызывай инструмент.\n"
-                    "• Если уточнение было про предметную область (RAG-домен: "
-                    "инструкции, регламенты, «личный или общий», «какой раздел») — "
-                    "верни content = \"\" (пусто), RAG-система ответит.\n"
-                    "НЕ задавай новое уточнение — информация уже есть в истории."
+                    f"★ Пользователь отвечает на уточнение:\n{followup_ctx}\n\n"
+                    "Если исходный вопрос требовал инструмент, и пользователь дал "
+                    "недостающий субъект — вызывай инструмент с полным субъектом из "
+                    "ответа. Если уточнение было про предметную область — оставь "
+                    "пустой ответ (RAG-система ответит). Новое уточнение — только "
+                    "при новой неоднозначности."
                 )))
 
-            if truncated_hist:
-                tool_messages.extend(truncated_hist)
+        # НЕ передаём полную историю в router:
+        # 8B видит в ней «вопрос → ответ-инструкция» и имитирует паттерн —
+        # пишет инструкцию вместо tool_call / пустого ответа.
+        # Контекст темы передаётся через `last_hint` выше (если был tool_call).
+        # Router нужен только: system prompt + hint + question.
 
         tool_messages.append(HumanMessage(content=question))
 
@@ -271,13 +278,13 @@ class AnswerGenerator:
             return None, tool_messages
 
 
-    @staticmethod
-    def _last_ai_text(hist: List[BaseMessage]) -> str:
-        """Content of the last AI message — for clarification detection."""
-        for m in reversed(hist):
-            if getattr(m, "type", None) == "ai":
-                return ((m.content or "") or "").strip()
-        return ""
+    # @staticmethod
+    # def _last_ai_text(hist: List[BaseMessage]) -> str:
+    #     """Content of the last AI message — for clarification detection."""
+    #     for m in reversed(hist):
+    #         if getattr(m, "type", None) == "ai":
+    #             return ((m.content or "") or "").strip()
+    #     return ""
 
     # ── Branch A: tool-flow ────────────────────────────────────
 
@@ -390,16 +397,23 @@ class AnswerGenerator:
             logger.warning(f"[{user_id}] tool-flow: retrieval error: {e}")
             return []
 
+
     def _sanitize_tool_args(
-        self, tool_calls: list, question: str, user_id: str,
+            self, tool_calls: list, question: str, user_id: str,
     ) -> None:
-        """Sanitize email args (8B mangles addresses)."""
+        """
+        Нормализация args перед вызовом tool:
+          - email args (sender, recipient, user_identifier) — sanitize_mail_arg
+            (исправляет транслитерацию, пробелы, сверяет с user_query)
+          - subject args (не email) — normalize_fio (Title Case):
+            "иванов иван" → "Иванов Иван"
+        """
         for tc in tool_calls:
-            keys = get_email_arg_keys(tc["name"])
-            if not keys:
-                continue
             args = dict(tc.get("args") or {})
-            for key in keys:
+
+            # 1. Email args — sanitize (пропустит ФИО: sanitize_mail_arg возвращает как есть)
+            email_keys = get_email_arg_keys(tc["name"])
+            for key in email_keys:
                 original = args.get(key)
                 if not original:
                     continue
@@ -410,8 +424,32 @@ class AnswerGenerator:
                         f"{original!r} -> {cleaned!r}"
                     )
                     args[key] = cleaned
-            args["user_query"] = question
-            tc["args"] = args
+
+            # 2. Subject args (не email) — normalize FIO (Title Case)
+            subject_keys = get_subject_arg_keys(tc["name"])
+            for key in subject_keys:
+                if key in email_keys:
+                    continue
+                original = args.get(key)
+                if not original:
+                    continue
+                normalized = normalize_fio(str(original))
+                if normalized != original:
+                    logger.debug(
+                        f"[{user_id}] tool_call {tc['name']}.{key}: "
+                        f"normalize FIO {original!r} -> {normalized!r}"
+                    )
+                    args[key] = normalized
+
+            # 3. user_query — только для tool'ов, чей signature принимает его
+            # (check_mail_logs). get_exchange_mailbox_info НЕ принимает —
+            # передача вызывала TypeError «unexpected keyword argument user_query».
+            if tool_accepts_user_query(tc["name"]):
+                args["user_query"] = question
+
+            if args:
+                tc["args"] = args
+
 
     @staticmethod
     def _prepare_tool_result_for_llm(
