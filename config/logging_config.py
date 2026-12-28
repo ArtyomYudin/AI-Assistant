@@ -58,6 +58,20 @@ _NOISY_LOGGERS = {
     "langchain": logging.INFO,
     "langchain_core": logging.INFO,
     "langchain_openai": logging.INFO,
+
+    # ── Exchange / PowerShell ──
+    "pypsrp": logging.WARNING,
+    "pypsrp.messages": logging.WARNING,     # <-- самый шумный
+    "pypsrp.wsman": logging.WARNING,
+    "pypsrp.negotiate": logging.WARNING,
+    "pypsrp.powershell": logging.WARNING,
+    "pypsrp.client": logging.WARNING,
+    "spnego": logging.WARNING,
+    "spnego._ntlm": logging.WARNING,
+    "spnego._negotiate": logging.WARNING,
+    "asyncssh": logging.WARNING,
+    "asyncssh.channel": logging.WARNING,
+    "asyncssh.connection": logging.WARNING,
 }
 
 
