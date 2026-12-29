@@ -32,6 +32,9 @@ from core.tools.registry import get_subject_arg_keys
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _LOGIN_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _NAME_RE = re.compile(r"^[А-Яа-яЁё]+(?:[\s\-]+[А-Яа-яЁё]+)+$")
+_NAME_WITH_INITIALS_RE = re.compile(
+    r"([А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)*)\s+([А-Яа-яЁё]\.(?:\s*[А-Яа-яЁё]\.)?)"
+)
 _SURNAME_SUFFIX_RE = re.compile(
     r"(ов|ев|ёв|ин|ын|ский|цкий|ой|ая|ых|их|ова|ева|ина|ына)$",
     re.IGNORECASE,
@@ -56,7 +59,7 @@ def looks_like_subject(value: str) -> bool:
         return True
     if 2 <= len(v) <= 64 and _LOGIN_RE.match(v):
         return True
-    if _NAME_RE.match(v):
+    if _NAME_RE.match(v) or _NAME_WITH_INITIALS_RE.fullmatch(v):
         return True
     # Одиночная кириллическая фамилия с типичным суффиксом
     if (v.isalpha()
@@ -107,16 +110,21 @@ def is_truncated_json(content: str) -> bool:
 def normalize_fio(value: str) -> str:
     """
     Title Case для ФИО: 'иванов иван' → 'Иванов Иван'.
+    Инициалы приводятся к верхнему регистру: 'иванов и.и.' → 'Иванов И.И.'.
 
     Не трогает:
       - значения без кириллицы (email, логины)
-      - значения с точкой (инициалы: 'Иванов И.' — оставить как есть)
+      - другие значения с точкой
     """
     if not value:
         return value
     if not _CYRILLIC_RE.search(value):
         return value
     v = " ".join(value.strip().split())
+    abbreviated_name = _NAME_WITH_INITIALS_RE.fullmatch(v)
+    if abbreviated_name:
+        surname, initials = abbreviated_name.groups()
+        return f"{surname.title()} {initials.upper()}"
     if "." in v:
         return v
     return " ".join(w.capitalize() if w else w for w in v.split())
