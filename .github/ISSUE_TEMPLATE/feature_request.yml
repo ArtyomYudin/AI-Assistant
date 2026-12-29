@@ -1,0 +1,59 @@
+name: Feature Request / Enhancement
+description: Propose a new feature, refactoring, or pipeline improvement
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      options:
+        - Orchestration / Routing
+        - Retrieval / Milvus
+        - Tool-calling / Validation
+        - Streaming / API
+        - Ingestion / Docling
+        - UI (Gradio)
+        - Config / Deployment
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Context
+      description: What limitation, bottleneck, or task does this address?
+      placeholder: Currently PDF files are parsed with PyPDF2 without tables or images...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you plan to implement this.
+    validations:
+      required: true
+
+  - type: textarea
+    id: technical_notes
+    attributes:
+      label: Technical Notes / Affected Files (Optional)
+      description: Mention modules, config parameters, or edge cases to consider.
+      placeholder: core/ingestion/document_loader.py, config/rag_config.py
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      value: |
+        - [ ] Feature implemented and tested
+        - [ ] Unit / integration tests added
+        - [ ] Documentation / README updated (if applicable)
+    validations:
+      required: true
+

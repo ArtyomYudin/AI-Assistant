@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a bug in RAG pipeline, tool-calling, routing, or streaming
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Please make sure to anonymize any internal company domains, IP addresses, or real user emails/names before submitting.**
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Orchestration / Routing
+        - Retrieval / Milvus
+        - Tool-calling / Validation
+        - Streaming / API
+        - Ingestion / Docling
+        - UI (Gradio)
+        - Config / Deployment
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Clear description of what happened vs. what you expected.
+      placeholder: When MODE=llm_only is enabled, retrieval is still triggered unconditionally...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      value: |
+        1. 
+        2. 
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      value: |
+        **Expected Behavior:**
+        
+
+        **Actual Behavior:**
+
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste execution logs or tracebacks here (automatically wrapped in a code block).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: cause
+    attributes:
+      label: Possible Cause / Proposed Fix (Optional)
+      description: File path, function name, or hypothesis on how to fix it.
+      placeholder: core/orchestration/answer_generator.py -> stream()
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      value: |
+        - [ ] Bug is fixed and verified locally
+        - [ ] Unit test added
+        - [ ] No regressions in existing modes/pipelines
+    validations:
+      required: true

@@ -98,3 +98,7 @@ chroma_db/
 milvus_db/
 source_data/
 static/
+
+config/id_ed25519*
+*.pem
+*.key
