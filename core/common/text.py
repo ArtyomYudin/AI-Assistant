@@ -266,6 +266,50 @@ def hash_text(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
+# ── Форматирование потокового ответа ───────────────────────────
+
+_EMAIL_RE = re.compile(r"(?<![\w.%+@-])[\w%+-]+(?:\.[\w%+-]+)*@(?:[\w-]+\.)+[a-zA-Z]{2,}", re.ASCII)
+_EMAIL_START_RE = re.compile(r"(?<![\w.%+@-])[\w%+-]", re.ASCII)
+_EMAIL_GAP_RE = re.compile(r"(?<=[.@-])[ \t]+")
+
+
+class AnswerEmailFormatter:
+    """Убирает вставленные моделью пробелы только в адресах из контекста."""
+
+    def __init__(self, messages: list[BaseMessage]):
+        self._addresses = {
+            address.lower()
+            for message in messages if isinstance(message.content, str)
+            for address in _EMAIL_RE.findall(message.content)
+        }
+        # Адреса из промпта сопоставляем буквально. Не склеиваем «See. Next»
+        # и не меняем регистр, пунктуацию или пробелы вокруг адреса.
+        patterns = [
+            "".join(re.escape(c) + (r"[ \t]*" if c in ".@-" else "") for c in address)
+            for address in sorted(self._addresses, key=len, reverse=True)
+        ]
+        self._pattern = re.compile(
+            r"(?<![\w.%+@-])(?:" + "|".join(patterns) + r")(?![\w-])",
+            re.ASCII | re.IGNORECASE,
+        ) if patterns else None
+
+    def split(self, text: str, *, final: bool = False) -> tuple[str, str]:
+        """Готовый текст и хвост, который может продолжиться в следующем токене."""
+        if not self._pattern:
+            return text, ""
+
+        # Даже полный адрес на границе токена может быть началом более длинного.
+        pending = ""
+        if not final:
+            for match in _EMAIL_START_RE.finditer(text):
+                tail = text[match.start():]
+                prefix = _EMAIL_GAP_RE.sub("", tail).lower()
+                if any(address.startswith(prefix) for address in self._addresses):
+                    text, pending = text[:match.start()], tail
+                    break
+        return self._pattern.sub(lambda m: _EMAIL_GAP_RE.sub("", m.group()), text), pending
+
+
 # ── Markdown / BM25 ────────────────────────────────────────────
 
 def clean_md_content(content: str) -> str:
