@@ -32,4 +32,4 @@ jobs:
         env:
           PYTHONPATH: .
         run: |
-          pytest -v -o asyncio_default_fixture_loop_scope=function
+          pytest -v --asyncio-mode=auto -o asyncio_default_fixture_loop_scope=function
