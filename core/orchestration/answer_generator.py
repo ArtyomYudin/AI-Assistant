@@ -35,7 +35,7 @@ from core.orchestration.image_placeholders import ImagePlaceholderEngine
 from core.models.rate_limiter import LLMRateLimiter, RateLimitExceeded
 from core.tools.context import run_tool_calls_with_attachments
 from core.tools.executor import ToolExecutor
-from core.common.text import count_tokens, count_msg_tokens, truncate_text_by_tokens
+from core.common.text import AnswerEmailFormatter, count_tokens, count_msg_tokens, truncate_text_by_tokens
 from core.tools.hints import format_tool_hint
 from core.tools.shared.email_sanitizer import sanitize_mail_arg
 from core.tools.arg_validation import (
@@ -718,7 +718,7 @@ class AnswerGenerator:
         Shared streaming pipeline:
           1. Stream tokens, expanding placeholders in-flight
           2. Yield response chunks (with buffer batching)
-          3. Expand full text, log metrics
+          3. Log metrics on the emitted text
           4. Save history (image URLs stripped)
           5. Yield attachments fallback if LLM dropped images inline
 
@@ -731,6 +731,7 @@ class AnswerGenerator:
         ttft = 0.0
         first_token = False
         pending = ""
+        emails = AnswerEmailFormatter(messages)
 
         if not self.llm_limiter.is_available():
             yield {"type": "status", "text": "⏳ Ожидаю свободный слот LLM...\n"}
@@ -751,19 +752,19 @@ class AnswerGenerator:
                         if yield_first_token_status:
                             yield {"type": "status", "text": "🧠 Генерирую ответ...\n"}
 
-                    full += content
                     out, pending = engine.expand_streaming(pending + content)
                     if out:
                         buffer += out
                         if len(buffer) > 50 or any(c in out for c in ".!?\n"):
-                            yield {"type": "response", "text": buffer}
-                            buffer = ""
+                            ready, buffer = emails.split(buffer)
+                            if ready:
+                                full += ready
+                                yield {"type": "response", "text": ready}
 
-                if buffer:
-                    yield {"type": "response", "text": buffer}
-
-                if pending:
-                    yield {"type": "response", "text": engine.expand(pending)}
+                ready, _ = emails.split(buffer + engine.expand(pending), final=True)
+                if ready:
+                    full += ready
+                    yield {"type": "response", "text": ready}
 
         except RateLimitExceeded as e:
             if attached_markdown:
@@ -779,8 +780,6 @@ class AnswerGenerator:
             yield {"type": "error", "text": "Произошла ошибка при генерации ответа."}
             return
 
-        # Finalize: expand placeholders in full
-        full = engine.expand(full)
         llm_only_reply = full
 
         # Append attached markdown (tool-flow) — not saved to history
