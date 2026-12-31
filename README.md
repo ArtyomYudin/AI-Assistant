@@ -9,7 +9,6 @@ Enterprise-grade RAG system for the IT support knowledge base: CCTV cameras, ser
 [![Milvus](https://img.shields.io/badge/Milvus-2.6.24-orange.svg)](https://milvus.io/)
 [![ROCm](https://img.shields.io/badge/ROCm-6.3-red.svg)](https://rocm.docs.amd.com/)
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-hipBLAS-blueviolet.svg)](https://github.com/ggerganov/llama.cpp)
-![Tests](https://github.com)
 
 ---
 
