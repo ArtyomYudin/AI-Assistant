@@ -80,7 +80,7 @@ Enterprise-grade RAG system for the IT support knowledge base: CCTV cameras, ser
 ### Request pipeline
 
 1. **Polite check** — "hi", "thanks" → instant reply without LLM.
-2. **Parallel**: `retriever` + history from Redis.
+2. **Parallel**: `retriever` + history from Redis. In `llm_only` mode, only history is loaded. Both the initial search and the follow-up retry are skipped.
 3. **Tool-check** — router LLM decides if a tool is needed. Outcomes:
    - **A.** `tool_calls` → `_tool_flow`: tools execute, RAG context is appended **after** `ToolMessage`.
    - **B.** `content` ending with `?` and `< 300 chars` → clarification shown to user, retrieval cancelled, no RAG.

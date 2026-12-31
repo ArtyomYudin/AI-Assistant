@@ -62,7 +62,7 @@ class AnswerGenerator:
 
     Dispatch:
       1) empty / polite → instant reply
-      2) parallel: retrieval + history
+      2) history in parallel with retrieval (except in llm_only)
       3) tool-check (router)
       4) three outcomes:
            A) tool_calls → tool-flow (tool + RAG context, parallel)
@@ -109,10 +109,10 @@ class AnswerGenerator:
                 f"[{user_id}] Question обрезан: {len(question)} → {len(question_for_llm)}"
             )
 
-        yield {"type": "status", "text": "🔍 Ищу информацию...\n"}
-
-        # Parallel: retrieval + history
-        retrieval_task = asyncio.create_task(self.retriever(question, user_id))
+        retrieval_task = None
+        if self.config.MODE != "llm_only":
+            yield {"type": "status", "text": "🔍 Ищу информацию...\n"}
+            retrieval_task = asyncio.create_task(self.retriever(question, user_id))
         history_task = asyncio.create_task(
             asyncio.to_thread(self.history_factory(user_id).get_messages)
         )
@@ -147,7 +147,7 @@ class AnswerGenerator:
         tool_messages: List[BaseMessage],
         question: str,
         hist: List[BaseMessage],
-        retrieval_task: asyncio.Task,
+        retrieval_task: Optional[asyncio.Task],
         start_time: float,
         user_id: str,
     ) -> AsyncIterator[dict]:
@@ -176,7 +176,7 @@ class AnswerGenerator:
         # Branch B: clarification from router
         if content and content.endswith("?") and len(content) < 300:
             logger.info(f"[{user_id}] tool-check → уточнение: {content[:80]!r}")
-            if not retrieval_task.done():
+            if retrieval_task is not None and not retrieval_task.done():
                 retrieval_task.cancel()
             self._save_clarification(user_id, question, content)
             yield {"type": "response", "text": content}
@@ -295,7 +295,7 @@ class AnswerGenerator:
         hist: List[BaseMessage],
         tool_messages: List[BaseMessage],
         first_response: BaseMessage,
-        retrieval_task: asyncio.Task,
+        retrieval_task: Optional[asyncio.Task],
         start_time: float,
     ) -> AsyncIterator[dict]:
         # 1. Await retrieval (already running in parallel)
@@ -381,9 +381,11 @@ class AnswerGenerator:
             yield chunk
 
     async def _await_retrieval(
-        self, task: asyncio.Task, user_id: str, timeout: float = 5.0,
+        self, task: Optional[asyncio.Task], user_id: str, timeout: float = 5.0,
     ) -> List[Document]:
-        """Await retrieval with timeout. Returns [] on any failure."""
+        """Await retrieval with timeout. Returns [] when disabled or on failure."""
+        if task is None:
+            return []
         try:
             docs = await asyncio.wait_for(task, timeout=timeout)
             logger.info(f"[{user_id}] tool-flow: retrieval вернул {len(docs)} docs")
@@ -572,31 +574,33 @@ class AnswerGenerator:
         question: str,
         user_id: str,
         hist: List[BaseMessage],
-        retrieval_task: asyncio.Task,
+        retrieval_task: Optional[asyncio.Task],
         start_time: float,
     ) -> AsyncIterator[dict]:
-        yield {"type": "status", "text": "📚 Ищу документы...\n"}
+        docs = []
+        if retrieval_task is not None:
+            yield {"type": "status", "text": "📚 Ищу документы...\n"}
 
-        try:
-            docs = await retrieval_task
-            logger.debug(f"[{user_id}] ✅ Найдено {len(docs)} документов")
-        except Exception as e:
-            logger.exception(f"[{user_id}] ❌ Ошибка поиска: {e}")
-            yield {"type": "error", "text": "Ошибка при поиске документов."}
-            return
-
-        # Follow-up retry if retrieval empty and history exists
-        if not docs and hist:
-            docs = await self._followup_retry(question, user_id, hist)
-
-        if not docs:
-            if self.config.MODE == "rag":
-                yield {"type": "info", "text": "Информация не найдена."}
+            try:
+                docs = await retrieval_task
+                logger.debug(f"[{user_id}] ✅ Найдено {len(docs)} документов")
+            except Exception as e:
+                logger.exception(f"[{user_id}] ❌ Ошибка поиска: {e}")
+                yield {"type": "error", "text": "Ошибка при поиске документов."}
                 return
-            logger.info(f"[{user_id}] Нет документов — режим {self.config.MODE}")
-            docs = []
 
-        yield {"type": "status", "text": "✅ Документы найдены. Формирую ответ...\n"}
+            # Follow-up retry if retrieval empty and history exists
+            if not docs and hist:
+                docs = await self._followup_retry(question, user_id, hist)
+
+            if not docs:
+                if self.config.MODE == "rag":
+                    yield {"type": "info", "text": "Информация не найдена."}
+                    return
+                logger.info(f"[{user_id}] Нет документов — режим {self.config.MODE}")
+                docs = []
+
+            yield {"type": "status", "text": "✅ Документы найдены. Формирую ответ...\n"}
 
         # Replace URLs with placeholders
         engine = ImagePlaceholderEngine()
